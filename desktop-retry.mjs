@@ -30,6 +30,12 @@ const state = {
   lastIgnoredWindow: '',
   lastIgnoredText: '',
   lastError: '',
+  lastHeartbeatAt: 0,
+  restarts: 0,
+  lastRestartAt: 0,
+  watchdogKills: 0,
+  windowSkips: 0,
+  lastWarning: '',
 };
 
 // Timestamps of recent clicks so the dashboard can show the real workload
@@ -61,6 +67,8 @@ function recentHits(withinMs) {
 
 let child = null;
 let restartTimer = null;
+let watchdogTimer = null;
+let currentConfig = {};
 
 export function desktopRetrySupported() {
   return process.platform === 'win32';
@@ -84,6 +92,22 @@ export function desktopRetryCooldownSeconds(config = {}) {
   return Math.min(120, Math.max(3, Math.round(value)));
 }
 
+// A poll can sleep for the full cooldown after a click, so the heartbeat
+// deadline must include it plus a generous margin for slow UI Automation.
+export function watcherHeartbeatTimeoutMs(config = {}) {
+  return Math.max(45000, desktopRetryCooldownSeconds(config) * 1000 + 45000);
+}
+
+export function watcherStalled(snapshot = {}, now = Date.now(), timeoutMs = 60000) {
+  if (!snapshot.running) return false;
+  const last = Number(snapshot.lastHeartbeatAt || 0);
+  // A watcher from an older build sends no heartbeat. Never kill it just
+  // because the upgraded parent expects one: that would start a restart loop
+  // on every in-place update, before the new watcher is even running.
+  if (!(last > 0)) return false;
+  return now - last > timeoutMs;
+}
+
 export function parseDesktopRetryLine(line) {
   const text = String(line || '').trim();
   if (!text.startsWith('{')) return null;
@@ -103,6 +127,20 @@ export function desktopRetryState() {
 
 export function applyDesktopRetryEvent(payload) {
   if (!payload) return desktopRetryState();
+  if (payload.type === 'heartbeat') {
+    state.lastHeartbeatAt = Date.now();
+    return desktopRetryState();
+  }
+  // An unreadable foreign/elevated window is expected on Windows. It is a
+  // warning, not a failure: count it, but never overwrite the real lastError.
+  if (payload.type === 'warning') {
+    const raw = String(payload.message || '');
+    state.windowSkips += 1;
+    state.lastWarning = /process token/i.test(raw)
+      ? '无法读取某个系统或管理员窗口，已跳过（不影响其它窗口）'
+      : raw.slice(0, 200);
+    return desktopRetryState();
+  }
   if (payload.type === 'hit') {
     state.hits += 1;
     state.lastHitAt = Date.now();
@@ -138,11 +176,26 @@ export function applyDesktopRetryEvent(payload) {
   return desktopRetryState();
 }
 
+// A single unref'd timer watches the child for us. It deliberately never
+// changes the user's switch: it only recycles a watcher that stopped reporting.
+function ensureWatchdog() {
+  if (watchdogTimer) return;
+  watchdogTimer = setInterval(() => {
+    if (!child || !state.enabled) return;
+    if (!watcherStalled(desktopRetryState(), Date.now(), watcherHeartbeatTimeoutMs(currentConfig))) return;
+    state.watchdogKills += 1;
+    try { child.kill(); } catch { }
+  }, 5000);
+  watchdogTimer.unref?.();
+}
+
 export function startDesktopRetryWatcher(config = {}) {
   if (!desktopRetryEnabled(config)) return desktopRetryState();
   if (child) return desktopRetryState();
   state.enabled = true;
   state.lastError = '';
+  state.lastHeartbeatAt = 0;
+  currentConfig = config;
   try {
     const parentStartTime = new Date(Date.now() - Math.round(process.uptime() * 1000)).toISOString();
     child = spawn('powershell.exe', [
@@ -159,6 +212,7 @@ export function startDesktopRetryWatcher(config = {}) {
   }
   state.running = true;
   state.startedAt = Date.now();
+  ensureWatchdog();
   let buffer = '';
   child.stdout.on('data', chunk => {
     buffer += chunk.toString('utf8');
@@ -173,7 +227,10 @@ export function startDesktopRetryWatcher(config = {}) {
   child.on('exit', () => {
     child = null;
     state.running = false;
+    state.lastHeartbeatAt = 0;
     if (!state.enabled) return;
+    state.restarts += 1;
+    state.lastRestartAt = Date.now();
     clearTimeout(restartTimer);
     restartTimer = setTimeout(() => {
       restartTimer = null;

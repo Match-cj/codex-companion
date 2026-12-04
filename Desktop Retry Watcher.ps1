@@ -77,6 +77,23 @@ try {
 
 $skipStreak = 0
 
+# The desktop contains windows owned by other sessions, elevated processes and
+# system services. UI Automation cannot open their process token, and one such
+# window must never abort the whole scan - otherwise the retry button in the
+# actual client is never reached and the watcher looks alive but does nothing.
+# Repeated identical warnings are throttled: they are expected, not a failure.
+$warningStreak = @{}
+function Emit-Throttled {
+  param([string]$Type = 'warning', [string]$Message = '', [string]$WindowName = '')
+  $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  $key = "$Type|$Message"
+  $last = 0
+  if ($warningStreak.ContainsKey($key)) { $last = [int64]$warningStreak[$key] }
+  if (($now - $last) -lt 60000) { return }
+  $warningStreak[$key] = $now
+  Emit @{ type = $Type; at = (Get-Date).ToUniversalTime().ToString('o'); window = $WindowName; message = $Message }
+}
+
 # Only a retry that belongs to a capacity error ("model is busy") is worth
 # pressing. A Retry shown for any other failure (for example a conversation
 # stuck on a retired model) cannot succeed, so the watcher reads the error
@@ -154,15 +171,26 @@ try {
 }
 
 while (ParentAlive) {
+  # A heartbeat on every poll lets the parent tell a hung UI Automation call
+  # from a watcher that stopped working. The parent accounts for long cooldowns.
+  Emit @{ type = 'heartbeat'; at = (Get-Date).ToUniversalTime().ToString('o') }
+  $windows = $null
   try {
     $windows = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
+  } catch {
+    Emit-Throttled -Type 'warning' -Message "desktop scan failed: $($_.Exception.Message)" -WindowName ''
+  }
+  if ($windows) {
     foreach ($window in $windows) {
+      # Contain every failure to this one window. A protected/foreign window
+      # must not stop the scan before the real client is examined.
+      try {
       $procName = (Get-Process -Id $window.Current.ProcessId -ErrorAction SilentlyContinue).ProcessName
       if (-not $procName) { continue }
       if ($procName -notmatch $ProcessPattern) { continue }
       $buttons = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $buttonCondition)
       foreach ($button in $buttons) {
-        $name = $button.Current.Name
+        try { $name = $button.Current.Name } catch { continue }
         if ($name -ne $retryName -and $name -ne 'Retry') { continue }
         # Identify the exact button instance so a stuck one (a popup Retry that
         # never resolves) can be told apart from a fresh retry elsewhere.
@@ -253,9 +281,12 @@ while (ParentAlive) {
         Emit @{ type = 'hit'; at = (Get-Date).ToUniversalTime().ToString('o'); window = $window.Current.Name; proc = $procName; method = $method; windowState = $windowState }
         Start-Sleep -Seconds $CooldownSeconds
       }
+      } catch {
+        $windowName = ''
+        try { $windowName = [string]$window.Current.Name } catch { }
+        Emit-Throttled -Type 'warning' -Message "window scan failed: $($_.Exception.Message)" -WindowName $windowName
+      }
     }
-  } catch {
-    Emit @{ type = 'error'; message = $_.Exception.Message }
   }
   # Buttons that vanished (popup closed, error gone) get a clean slate: next
   # time they appear the user is told again if they still cannot be retried.

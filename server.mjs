@@ -41,7 +41,7 @@ import { protectCredential, unprotectCredential } from './credential-crypto.mjs'
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.68';
+const APP_VERSION = '1.0.69';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -790,6 +790,10 @@ function desktopRetryStatusText() {
     if (retry.skipped) lines.push(`因为你在用鼠标，跳过 ${retry.skipped} 次`);
     if (retry.lastIgnoredAt) lines.push(`最近没点：不是模型繁忙的重试（${retry.lastIgnoredText || '没读到错误原文'}），需要你手动处理`);
     if (retry.lastError) lines.push(`最近错误：${retry.lastError}`);
+    if (retry.lastHeartbeatAt) lines.push(`最近心跳：${new Date(retry.lastHeartbeatAt).toLocaleTimeString('zh-CN', { hour12: false })}`);
+    if (retry.restarts) lines.push(`后台监视器已自动重启：${retry.restarts} 次（最近 ${new Date(retry.lastRestartAt).toLocaleString('zh-CN', { hour12: false })}）`);
+    if (retry.watchdogKills) lines.push(`无心跳自动拉起：${retry.watchdogKills} 次`);
+    if (retry.windowSkips) lines.push(`跳过读不到的窗口：${retry.windowSkips} 次${retry.lastWarning ? `（${retry.lastWarning}）` : ''}`);
     lines.push(`繁忙提示：已静默，每 ${Math.max(1, Math.round(Number(config.desktopRetryQuietMinutes) || 10))} 分钟最多提醒一次`);
   }
   return lines.join('\n');

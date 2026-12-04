@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { desktopRetryEnabled, desktopTakeoverAllowed, desktopRetryCooldownSeconds, parseDesktopRetryLine, applyDesktopRetryEvent, desktopRetryState, setDesktopRetryNotifier } from '../desktop-retry.mjs';
+import { desktopRetryEnabled, desktopTakeoverAllowed, desktopRetryCooldownSeconds, watcherHeartbeatTimeoutMs, watcherStalled, parseDesktopRetryLine, applyDesktopRetryEvent, desktopRetryState, setDesktopRetryNotifier } from '../desktop-retry.mjs';
 const widget = fs.readFileSync(new URL('../Quota Widget WPF.ps1', import.meta.url), 'utf8');
 const watcherScript = fs.readFileSync(new URL('../Desktop Retry Watcher.ps1', import.meta.url), 'utf8');
 
@@ -28,6 +28,31 @@ test('cooldown is clamped to a sane range', () => {
   assert.equal(desktopRetryCooldownSeconds({ desktopRetryCooldownSeconds: 1 }), 3);
   assert.equal(desktopRetryCooldownSeconds({ desktopRetryCooldownSeconds: 999 }), 120);
   assert.equal(desktopRetryCooldownSeconds({ desktopRetryCooldownSeconds: 20 }), 20);
+});
+
+test('a hung watcher is detected, but an older watcher without heartbeat is never killed', () => {
+  assert.equal(watcherHeartbeatTimeoutMs({}), 53000);
+  assert.equal(watcherHeartbeatTimeoutMs({ desktopRetryCooldownSeconds: 120 }), 165000);
+  assert.equal(watcherHeartbeatTimeoutMs({ desktopRetryCooldownSeconds: 1 }), 48000);
+  const now = Date.now();
+  assert.equal(watcherStalled({ running: true, lastHeartbeatAt: 0 }, now, 5000), false, 'legacy watcher must survive an in-place update');
+  assert.equal(watcherStalled({ running: false, lastHeartbeatAt: 1 }, now, 5), false);
+  assert.equal(watcherStalled({ running: true, lastHeartbeatAt: now }, now, 5), false);
+  assert.equal(watcherStalled({ running: true, lastHeartbeatAt: now - 6 }, now, 5), true);
+});
+
+test('heartbeats and unreadable windows never look like click failures', () => {
+  const before = desktopRetryState();
+  applyDesktopRetryEvent({ type: 'heartbeat' });
+  const afterBeat = desktopRetryState();
+  assert.ok(afterBeat.lastHeartbeatAt >= before.lastHeartbeatAt);
+  assert.equal(afterBeat.hits, before.hits);
+  applyDesktopRetryEvent({ type: 'warning', message: 'window scan failed: Could not open the process token', window: 'svchost' });
+  const after = desktopRetryState();
+  assert.equal(after.windowSkips, before.windowSkips + 1);
+  assert.equal(after.lastError, before.lastError, 'a foreign window is not a watcher failure');
+  assert.match(after.lastWarning, /管理员窗口/);
+  assert.equal(after.hits, before.hits);
 });
 
 test('watcher output lines are parsed defensively', () => {
@@ -99,6 +124,22 @@ test('the watcher decides by the error text, and keeps clicking capacity errors 
   assert.doesNotMatch(watcherScript, /type = 'stalled'/);
   // The text check must run before any click is performed.
   assert.ok(watcherScript.indexOf('capacityPattern') < watcherScript.indexOf('InvokePattern'));
+});
+
+test('one unreadable window cannot abort the whole desktop scan', () => {
+  assert.match(watcherScript, /type = 'heartbeat'/, 'no liveness signal for the parent');
+  assert.match(watcherScript, /function Emit-Throttled/, 'warnings would flood the parent');
+  assert.match(watcherScript, /window scan failed/, 'per-window failure is not reported');
+  const loop = watcherScript.slice(watcherScript.indexOf('while (ParentAlive)'));
+  const windowLoop = loop.indexOf('foreach ($window in $windows)');
+  const perWindowTry = loop.indexOf('try {', windowLoop);
+  const buttonScan = loop.indexOf('$window.FindAll', windowLoop);
+  assert.ok(windowLoop > -1 && perWindowTry > windowLoop && perWindowTry < buttonScan,
+    'window-level try/catch must wrap the button scan');
+  assert.ok(!loop.includes("Emit @{ type = 'error'; message = $_.Exception.Message }"),
+    'a skipped window must not be emitted as a fatal watcher error');
+  assert.match(watcherScript, /try \{ \$name = \$button\.Current\.Name \} catch \{ continue \}/,
+    'one bad button must not abort the remaining buttons');
 });
 
 test('floating window exposes the retry switch through the same config field', () => {
