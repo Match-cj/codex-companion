@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { notificationEnabled, notificationRules, notificationType, resetReminderLeads, validateNotificationSettings, nextResetReminder, nextWasteReminder, planExpiryStale, planExpirySuffix, parseClockMinutes, shanghaiClockMinutes, inQuietHours, quietHoursMutes } from '../notification-settings.mjs';
+import { notificationEnabled, notificationRules, notificationType, resetReminderLeads, validateNotificationSettings, nextResetReminder, nextWasteReminder, planExpiryStale, planExpirySuffix, parseClockMinutes, shanghaiClockMinutes, inQuietHours, quietHoursMutes, migrateQuietHours, QUIET_HOURS_DEFAULT_VERSION } from '../notification-settings.mjs';
 
 test('paid plan with past expiry is stale data, not a real expiry (no scary text, suffix suppressed)', () => {
   const past = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
@@ -148,4 +148,18 @@ test('validateNotificationSettings accepts quiet hours fields and rejects bad ti
   assert.deepEqual(validateNotificationSettings({ quietHoursEnabled: true, quietHoursStart: '22:30', quietHoursEnd: '07:15' }), { quietHoursEnabled: true, quietHoursStart: '22:30', quietHoursEnd: '07:15' });
   assert.throws(() => validateNotificationSettings({ quietHoursStart: '25:00' }), /HH:MM/);
   assert.throws(() => validateNotificationSettings({ quietHoursEnabled: 'yes' }), /开关/);
+});
+
+test('migrateQuietHours opens quiet hours for unmarked legacy configs but respects explicit user choice after', () => {
+  // 旧配置：存了继承来的 false、没有版本标记 —— 必须强制开启一次（这就是同事装了没生效的根因）。
+  const legacy = { quietHoursEnabled: false, quietHoursStart: '22:00', quietHoursEnd: '08:00' };
+  assert.deepEqual(migrateQuietHours(legacy), { quietHoursEnabled: true, quietHoursDefaultVersion: QUIET_HOURS_DEFAULT_VERSION });
+  // 全新配置：没有任何字段 —— 也要开启。
+  assert.deepEqual(migrateQuietHours({}), { quietHoursEnabled: true, quietHoursDefaultVersion: QUIET_HOURS_DEFAULT_VERSION });
+  // 已打标记且用户主动关掉 —— 尊重，不再覆盖。
+  const optedOut = { quietHoursEnabled: false, quietHoursDefaultVersion: QUIET_HOURS_DEFAULT_VERSION };
+  assert.deepEqual(migrateQuietHours(optedOut), {});
+  // 已打标记且开启 —— 不动。
+  const optedIn = { quietHoursEnabled: true, quietHoursDefaultVersion: QUIET_HOURS_DEFAULT_VERSION };
+  assert.deepEqual(migrateQuietHours(optedIn), {});
 });

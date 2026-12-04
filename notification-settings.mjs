@@ -43,6 +43,16 @@ export function shanghaiClockMinutes(value) {
   return hour * 60 + minute;
 }
 
+// 旧版默认把免打扰关着，等于功能白做。旧配置里存的 false 是继承来的默认值，
+// 不是用户主动关的。用一次性版本标记：没标记的旧配置强制开启一次；打标记后
+// 用户再手动开/关都尊重，不再被覆盖。
+export const QUIET_HOURS_DEFAULT_VERSION = 2;
+export function migrateQuietHours(storedConfig) {
+  const stored = storedConfig && typeof storedConfig === 'object' ? storedConfig : {};
+  if (stored.quietHoursDefaultVersion === QUIET_HOURS_DEFAULT_VERSION) return {};
+  return { quietHoursEnabled: true, quietHoursDefaultVersion: QUIET_HOURS_DEFAULT_VERSION };
+}
+
 export function inQuietHours(config, nowMs = Date.now()) {
   if (!config?.quietHoursEnabled) return false;
   const start = parseClockMinutes(config.quietHoursStart, 22 * 60);

@@ -13,7 +13,7 @@ import { finalHtmlPaths, readRelayHtml } from './file-relay.mjs';
 import { observeEarlyQuotaReset } from './quota-reset.mjs';
 import { isQuotaExhaustedText, quotaLeft, quotaLeftText, pickQuotaSwitchTarget, findAccountByName, parseSwitchCommand } from './quota-switch.mjs';
 import { buildQuotaFacts } from './quota-facts.mjs';
-import { notificationRules, notificationEnabled, notificationType, resetReminderLeads, validateNotificationSettings, nextResetReminder, nextWasteReminder, parseExpirySeconds, planExpirySuffix, planExpiryStale, quietHoursMutes, inQuietHours } from './notification-settings.mjs';
+import { notificationRules, notificationEnabled, notificationType, resetReminderLeads, validateNotificationSettings, nextResetReminder, nextWasteReminder, parseExpirySeconds, planExpirySuffix, planExpiryStale, quietHoursMutes, inQuietHours, migrateQuietHours, QUIET_HOURS_DEFAULT_VERSION } from './notification-settings.mjs';
 import { recoverReplyTarget } from './feishu-reply-recovery.mjs';
 import { desktopRetryState, desktopTakeoverAllowed, syncDesktopRetryWatcher, startDesktopRetryWatcher, stopDesktopRetryWatcher, setDesktopRetryNotifier } from './desktop-retry.mjs';
 import { validateWebhooks, activeWebhookTargets, sendWebhooks, kindLabel as webhookKindLabel, friendlyWebhookReason } from './webhook-notify.mjs';
@@ -41,7 +41,7 @@ import { protectCredential, unprotectCredential } from './credential-crypto.mjs'
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.67';
+const APP_VERSION = '1.0.68';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -72,10 +72,11 @@ const defaultConfig = {
   feishuImageRelayEnabled: true,
   feishuImageRelayRoot: '',
   stallMinutes: 3,
-  // 免打扰时段：次要通知照常记历史、不推送；任务相关照常推送。
-  quietHoursEnabled: false,
+  // 免打扰时段：次要通知照常记历史、不推送；任务相关照常推送。默认开启。
+  quietHoursEnabled: true,
   quietHoursStart: '22:00',
   quietHoursEnd: '08:00',
+  quietHoursDefaultVersion: QUIET_HOURS_DEFAULT_VERSION,
   quotaRefreshMinutes: 5,
   resetReminderMinutes: 15,
   // 防浪费提醒：5 小时额度重置前还剩很多时提醒一次，别让会员费白花。
@@ -4286,7 +4287,9 @@ async function recoverUpdateState() {
 
 async function main() {
   const storedConfig = await readJson(configPath);
-  config = { ...defaultConfig, ...storedConfig };
+  config = { ...defaultConfig, ...storedConfig, ...migrateQuietHours(storedConfig) };
+  // 旧配置里继承来的关闭状态已升级为默认开启，回写一次让标记落盘；之后用户手动开关都尊重。
+  if (migrateQuietHours(storedConfig).quietHoursEnabled) saveConfig().catch(() => {});
   // Before anything else: confirm a finished in-place update, or undo a broken one.
   await recoverUpdateState();
   if (storedConfig.feishuTopicRootSchemaVersion !== 2) {
