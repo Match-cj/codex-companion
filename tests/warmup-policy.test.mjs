@@ -90,13 +90,63 @@ test('widget lets a full-quota account warm up even with a stale reset timestamp
   assert.match(widget, /function Get-WindowTooltip/);
   assert.match(widget, /\$warmItem\.IsEnabled=\$false;\$warmItem\.Header=\$advice\.Menu/);
   assert.match(widget, /\$fiveBox\.ToolTip=Get-WindowTooltip \$a 'primary'/);
-  assert.match(widget, /if\(\$advice\.Skip\)\{\[Windows\.MessageBox\]::Show\(\$advice\.Text/);
+  assert.match(widget, /if\(\$advice\.Skip\)\{/);
+  assert.match(widget, /\[Windows\.MessageBox\]::Show\(\$advice\.Text,'预热已跳过','OK','Information'\)|\$script:ModalInProgress=\$true[\s\S]{0,120}预热已跳过/);
   assert.match(widget, /if\(\$used-le 0\)/);
   assert.match(widget, /额度满格 · 点预热核对窗口/);
   assert.match(widget, /-TimeoutSec 210/);
   assert.match(widget, /\$result\.ok-eq\$false/);
   assert.match(widget, /预热没有成功/);
   assert.doesNotMatch(widget, /让 5 小时额度窗口从现在开始计时/);
+});
+
+test('widget traces every warmup step so a silent click is diagnosable', () => {
+  const widget = fs.readFileSync(new URL('../Quota Widget WPF.ps1', import.meta.url), 'utf8');
+  // 用户点了「是」却查不到卡在哪一步的根因：预热链路没有任何记录。
+  // 菜单点击→判定跳过→弹确认→选择结果→请求发出→响应→失败，每步都必须留痕。
+  for (const stage of [
+    'warmup_menu_clicked',
+    'warmup_skipped_by_advice',
+    'warmup_confirm_shown',
+    'warmup_confirm_result',
+    'warmup_cancelled',
+    'warmup_request_started',
+    'warmup_request_response',
+    'warmup_failed',
+    'warmup_ignored_busy',
+  ]) {
+    assert.match(widget, new RegExp(`Trace-WidgetSwitch '${stage}'`), `missing trace stage: ${stage}`);
+  }
+  assert.match(widget, /Trace-WidgetSwitch 'warmup_confirm_result' \$tag \("result=\$choice value=\$\(\[int\]\$choice\)/);
+  assert.match(widget, /Trace-WidgetSwitch 'warmup_request_response' \$tag \("ok=\$\(\$result\.ok\)/);
+});
+
+test('confirm dialog is shielded from the global outside-click hook so Yes is not swallowed', () => {
+  const widget = fs.readFileSync(new URL('../Quota Widget WPF.ps1', import.meta.url), 'utf8');
+  // 2026-12-05 16:02 实测：预热确认框弹出时 OutsideTimer 把「在确认框上点是」判成面板外点击，
+  // 触发 Close-Detail 连带把 MessageBox 打成 No，请求没发。切换账号因为有 SwitchInProgress 锁 42/42 成功。
+  // 根因收口：弹框前设 ModalInProgress，两个全局钩子都检查它，finally 必须解锁。
+  assert.match(widget, /\$script:ModalInProgress=\$false;/);
+  assert.match(widget, /function Ensure-WidgetTopmost\{[\s\S]{0,120}\$script:ModalInProgress\)/);
+  assert.match(widget, /function Handle-OutsidePointerDown\(\$cursor\)\{[\s\S]{0,160}\$script:ModalInProgress\)/);
+  const shown = widget.indexOf("Trace-WidgetSwitch 'warmup_confirm_shown'");
+  const lock = widget.indexOf('$script:ModalInProgress=$true', shown);
+  const choice = widget.indexOf('$choice=[Windows.MessageBox]::Show($owner', shown);
+  const unlock = widget.indexOf('$script:ModalInProgress=$false', shown);
+  assert.ok(shown > 0 && lock > shown && choice > lock && unlock > choice, 'modal lock must wrap the confirm dialog');
+  assert.match(widget, /\$owner=if\(\$null-ne\$script:Detail -and \$script:Detail\.IsVisible\)\{\$script:Detail\}else\{\$Window\}/);
+  assert.match(widget, /finally\{\$script:ModalInProgress=\$false;\$script:WarmupInProgress=\$false/);
+});
+
+test('server logs warmup HTTP request before any validation so rejected clicks are visible', () => {
+  const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
+  assert.match(server, /appendWarmupLog\(`收到预热 HTTP 请求：confirm=/);
+  assert.match(server, /预热被拒：缺少确认字段/);
+  assert.match(server, /预热被拒：找不到账号/);
+  // 留痕必须发生在校验抛错之前，否则失败路径依然查不到。
+  const httpLog = server.indexOf('收到预热 HTTP 请求：confirm=');
+  const confirmGuard = server.indexOf('预热被拒：缺少确认字段');
+  assert.ok(httpLog > 0 && confirmGuard > httpLog, 'HTTP log must precede validation');
 });
 
 test('dashboard states the verified result and the log path', () => {
@@ -111,7 +161,7 @@ test('widget, server and package versions stay aligned', () => {
   const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
   const widget = fs.readFileSync(new URL('../Quota Widget WPF.ps1', import.meta.url), 'utf8');
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '1.0.69');
-  assert.match(server, /const APP_VERSION = '1\.0\.69'/);
-  assert.match(widget, /\$script:AppVersion='1\.0\.69'/);
+  assert.equal(pkg.version, '1.0.71');
+  assert.match(server, /const APP_VERSION = '1\.0\.71'/);
+  assert.match(widget, /\$script:AppVersion='1\.0\.71'/);
 });

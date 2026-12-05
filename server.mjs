@@ -41,7 +41,7 @@ import { protectCredential, unprotectCredential } from './credential-crypto.mjs'
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.69';
+const APP_VERSION = '1.0.71';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -3521,10 +3521,13 @@ async function handle(req, res) {
       return send(res,200,{...result,message:buildResetResultText({name,verdict:result.verdict,before:result.before,after:result.after,uncertain:result.uncertain})});
     }
     if (req.method==='POST'&&u.pathname==='/api/accounts/warmup'){
-      if(data.confirm!==true)throw Error('预热会发送一次最小请求并启动额度窗口，请先确认。');
+      // 端点一被碰到就留痕：以前校验失败是静默抛错，用户点了「是」却查不到任何记录，
+      // 只能靠猜是确认框没发、还是请求到了但被拒。现在两条失败路径都写日志。
+      await appendWarmupLog(`收到预热 HTTP 请求：confirm=${data.confirm===true} id=${String(data.id||'').slice(0,60)}`);
+      if(data.confirm!==true){await appendWarmupLog('预热被拒：缺少确认字段','WARN');throw Error('预热会发送一次最小请求并启动额度窗口，请先确认。');}
       const id=String(data.id);
       const account=accounts.find(item=>String(item.id)===id);
-      if(!account)throw Error('没有找到这个账号，请刷新后再试。');
+      if(!account){await appendWarmupLog(`预热被拒：找不到账号 ${id.slice(0,60)}`,'WARN');throw Error('没有找到这个账号，请刷新后再试。');}
       const name=account.display_name||account.name||id;
       const before={...(account.usage||{})};
       const decision=warmupDecision(before,{accountName:name});

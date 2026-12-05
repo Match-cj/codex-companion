@@ -61,7 +61,7 @@ test('switch confirmation owns its window and suppresses floating-window interfe
   assert.match(action, /MessageBox\]::Show\(\$owner,/);
   assert.match(action, /MessageBoxButton\]::OKCancel/);
   assert.match(action, /value=\$\(\[int\]\$choice\)/);
-  assert.match(widget, /if\(\$script:MenuOpen -or \$script:SwitchInProgress\)\{return\}/);
+  assert.match(widget, /if\(\$script:MenuOpen -or \$script:SwitchInProgress -or \$script:ModalInProgress\)\{return\}/);
   assert.match(widget, /function Close-Detail\(\[switch\]\$Force\)\{if\(\$script:SwitchInProgress -and -not\$Force\)\{return\}/);
   assert.match(action, /finally\{\$script:SwitchInProgress=\$false/);
 });

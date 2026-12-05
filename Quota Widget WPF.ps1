@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 Add-Type 'using System; using System.Runtime.InteropServices; public static class CompanionMouse { [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key); [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags); [DllImport("user32.dll", EntryPoint="GetWindowLongW")] public static extern int GetWindowLong(IntPtr hwnd, int index); [DllImport("user32.dll", EntryPoint="SetWindowLongW")] public static extern int SetWindowLong(IntPtr hwnd, int index, int value); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }'
-$script:Port=$Port; $script:AppVersion='1.0.69'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
+$script:Port=$Port; $script:AppVersion='1.0.71'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
 $mutexName=if($SelfTest){'Global\CodexCompanionQuotaWidget_v5_selftest'}else{'Global\CodexCompanionQuotaWidget_v5'}
 $script:Mutex=New-Object System.Threading.Mutex($false,$mutexName); if(-not $script:Mutex.WaitOne(0,$false)){exit}
 $Transparent=[Windows.Media.Brushes]::Transparent
@@ -167,7 +167,7 @@ function New-Quota($tag,$remaining,$countdown,$width){
 $script:MenuOpen=$false
 $Window=New-Object Windows.Window;$Window.Width=72;$Window.Height=72;$Window.WindowStyle='None';$Window.ResizeMode='NoResize';$Window.AllowsTransparency=$true;$Window.Background=$Transparent;$Window.Topmost=$true;$Window.ShowInTaskbar=$false;$Window.UseLayoutRounding=$true;$Window.SnapsToDevicePixels=$true
 function Ensure-WidgetTopmost{
- if($script:MenuOpen -or $script:SwitchInProgress){return}
+ if($script:MenuOpen -or $script:SwitchInProgress -or $script:ModalInProgress){return}
  foreach($floatingWindow in @($Window,$script:Detail)){
   if($null-eq$floatingWindow-or-not$floatingWindow.IsVisible){continue}
   $handle=(New-Object Windows.Interop.WindowInteropHelper($floatingWindow)).Handle
@@ -297,7 +297,7 @@ function Test-ScreenPointInsideWindow($floatingWindow,$cursor){
  }catch{return $false}
 }
 function Handle-OutsidePointerDown($cursor){
- if($null-eq$script:Detail -or $script:SwitchInProgress -or $script:MenuOpen){return}
+ if($null-eq$script:Detail -or $script:SwitchInProgress -or $script:MenuOpen -or $script:ModalInProgress){return}
  if($Window.IsMouseOver -or $script:Detail.IsMouseOver){return}
  $insideMain=Test-ScreenPointInsideWindow $Window $cursor
  $insideDetail=Test-ScreenPointInsideWindow $script:Detail $cursor
@@ -464,31 +464,54 @@ function Get-WarmupAdvice($a){
  return $advice
 }
 function Warmup-WidgetAccount($accountId,$accountName){
- if($script:WarmupInProgress-or$SelfTest){return}
+ $tag=[string]$accountName
+ if($script:WarmupInProgress){Trace-WidgetSwitch 'warmup_ignored_busy' $tag;return}
+ if($SelfTest){return}
+ Trace-WidgetSwitch 'warmup_menu_clicked' $tag ("widget=$script:AppVersion pid=$PID")
  $status=$script:Status;if($null-eq$status){$status=Get-Status}
  $target=$null
  if($null-ne$status){$target=@($status.accounts|Where-Object{[string]$_.id-eq[string]$accountId})|Select-Object -First 1}
  $advice=Get-WarmupAdvice $target
- if($advice.Skip){[Windows.MessageBox]::Show($advice.Text,'预热已跳过','OK','Information')|Out-Null;return}
- $choice=[Windows.MessageBox]::Show("确定预热【${accountName}】吗？`n`n$($advice.Text)`n`n会消耗极少量额度；预热后会核对 5 小时窗口有没有真的从现在开始，不会假装成功。",'确认预热额度','YesNo','Information')
- if($choice-ne[Windows.MessageBoxResult]::Yes){return}
+ if($advice.Skip){
+  Trace-WidgetSwitch 'warmup_skipped_by_advice' $tag ([string]$advice.Text)
+  $script:ModalInProgress=$true
+  try{[Windows.MessageBox]::Show($advice.Text,'预热已跳过','OK','Information')|Out-Null}
+  finally{$script:ModalInProgress=$false}
+  return
+ }
+ $script:WarmupInProgress=$true
  try{
-  $script:WarmupInProgress=$true
+  Trace-WidgetSwitch 'warmup_confirm_shown' $tag ("menu=$($advice.Menu)")
+  # 模态期间必须挡住全局鼠标钩子：否则在确认框上点「是」会被 OutsideTimer 当成面板外点击，
+  # 触发 Close-Detail 连带把 MessageBox 打成 No（2026-12-05 16:02 实测，trace 同秒留痕）。
+  $script:ModalInProgress=$true
+  $owner=if($null-ne$script:Detail -and $script:Detail.IsVisible){$script:Detail}else{$Window}
+  $choice=[Windows.MessageBox]::Show($owner,"确定预热【${accountName}】吗？`n`n$($advice.Text)`n`n会消耗极少量额度；预热后会核对 5 小时窗口有没有真的从现在开始，不会假装成功。",'确认预热额度',[Windows.MessageBoxButton]::YesNo,[Windows.MessageBoxImage]::Information)
+  Trace-WidgetSwitch 'warmup_confirm_result' $tag ("result=$choice value=$([int]$choice) type=$($choice.GetType().FullName)")
+  $script:ModalInProgress=$false
+  if($choice-ne[Windows.MessageBoxResult]::Yes){Trace-WidgetSwitch 'warmup_cancelled' $tag ([string]$choice);return}
   [Windows.Input.Mouse]::OverrideCursor=[Windows.Input.Cursors]::Wait
   $payload=@{id=$accountId;confirm=$true}|ConvertTo-Json -Compress
   # 后台最长要等 Codex 210 秒；旧版 120 秒就超时，看起来就是「点了没反应」。
+  Trace-WidgetSwitch 'warmup_request_started' $tag ([string]$payload)
   $result=Invoke-RestMethod "http://127.0.0.1:$script:Port/api/accounts/warmup" -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($payload)) -TimeoutSec 210
+  Trace-WidgetSwitch 'warmup_request_response' $tag ("ok=$($result.ok) skipped=$($result.skipped) started=$($result.started) reason=$($result.reason) msg=$($result.message)")
   Update-Widget
   $msg=[string]$result.message
   if($null-ne$result.logPath-and$result.ok-ne$true){$msg="$msg`n`n日志：$($result.logPath)"}
-  if($result.ok-eq$false){[Windows.MessageBox]::Show($msg,'预热没有成功','OK','Error')|Out-Null}
-  elseif($result.skipped-eq$true){[Windows.MessageBox]::Show($msg,'预热已跳过','OK','Information')|Out-Null}
-  else{[Windows.MessageBox]::Show($msg,'预热成功','OK','Information')|Out-Null}
+  # 结果提示框同样要挡住钩子，避免顺手关面板。
+  $script:ModalInProgress=$true
+  if($result.ok-eq$false){[Windows.MessageBox]::Show($owner,$msg,'预热没有成功','OK','Error')|Out-Null}
+  elseif($result.skipped-eq$true){[Windows.MessageBox]::Show($owner,$msg,'预热已跳过','OK','Information')|Out-Null}
+  else{[Windows.MessageBox]::Show($owner,$msg,'预热成功','OK','Information')|Out-Null}
  }catch{
+  $err=Get-ApiErrorMessage $_
+  Trace-WidgetSwitch 'warmup_failed' $tag $err
   $log='';if($null-ne$script:Status-and$script:Status.PSObject.Properties['warmupLogPath']){$log=[string]$script:Status.warmupLogPath}
   $extra=if($log){"`n`n日志：$log"}else{''}
-  [Windows.MessageBox]::Show("额度预热失败：`n$(Get-ApiErrorMessage $_)$extra",'Codex Companion','OK','Error')|Out-Null
- }finally{$script:WarmupInProgress=$false;[Windows.Input.Mouse]::OverrideCursor=$null}
+  $script:ModalInProgress=$true
+  [Windows.MessageBox]::Show($owner,"额度预热失败：`n$err$extra",'Codex Companion','OK','Error')|Out-Null
+ }finally{$script:ModalInProgress=$false;$script:WarmupInProgress=$false;[Windows.Input.Mouse]::OverrideCursor=$null}
 }
 function New-DetailBody($status){
  $accounts=Get-DisplayAccounts $status
