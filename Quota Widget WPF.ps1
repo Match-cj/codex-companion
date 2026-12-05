@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 Add-Type 'using System; using System.Runtime.InteropServices; public static class CompanionMouse { [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key); [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags); [DllImport("user32.dll", EntryPoint="GetWindowLongW")] public static extern int GetWindowLong(IntPtr hwnd, int index); [DllImport("user32.dll", EntryPoint="SetWindowLongW")] public static extern int SetWindowLong(IntPtr hwnd, int index, int value); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }'
-$script:Port=$Port; $script:AppVersion='1.0.71'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
+$script:Port=$Port; $script:AppVersion='1.0.72'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:WarmupJob=$null; $script:WarmupPollTimer=$null; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
 $mutexName=if($SelfTest){'Global\CodexCompanionQuotaWidget_v5_selftest'}else{'Global\CodexCompanionQuotaWidget_v5'}
 $script:Mutex=New-Object System.Threading.Mutex($false,$mutexName); if(-not $script:Mutex.WaitOne(0,$false)){exit}
 $Transparent=[Windows.Media.Brushes]::Transparent
@@ -492,25 +492,68 @@ function Warmup-WidgetAccount($accountId,$accountName){
   if($choice-ne[Windows.MessageBoxResult]::Yes){Trace-WidgetSwitch 'warmup_cancelled' $tag ([string]$choice);return}
   [Windows.Input.Mouse]::OverrideCursor=[Windows.Input.Cursors]::Wait
   $payload=@{id=$accountId;confirm=$true}|ConvertTo-Json -Compress
-  # 后台最长要等 Codex 210 秒；旧版 120 秒就超时，看起来就是「点了没反应」。
+  # 后台最长要等 Codex 210 秒。旧版在 UI 线程同步等，实测 14 秒把窗口卡成「未响应」。
+  # 改成后台 runspace 发请求，UI 线程只用 DispatcherTimer 轮询，全程保持响应。
   Trace-WidgetSwitch 'warmup_request_started' $tag ([string]$payload)
-  $result=Invoke-RestMethod "http://127.0.0.1:$script:Port/api/accounts/warmup" -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($payload)) -TimeoutSec 210
-  Trace-WidgetSwitch 'warmup_request_response' $tag ("ok=$($result.ok) skipped=$($result.skipped) started=$($result.started) reason=$($result.reason) msg=$($result.message)")
-  Update-Widget
-  $msg=[string]$result.message
-  if($null-ne$result.logPath-and$result.ok-ne$true){$msg="$msg`n`n日志：$($result.logPath)"}
-  # 结果提示框同样要挡住钩子，避免顺手关面板。
-  $script:ModalInProgress=$true
-  if($result.ok-eq$false){[Windows.MessageBox]::Show($owner,$msg,'预热没有成功','OK','Error')|Out-Null}
-  elseif($result.skipped-eq$true){[Windows.MessageBox]::Show($owner,$msg,'预热已跳过','OK','Information')|Out-Null}
-  else{[Windows.MessageBox]::Show($owner,$msg,'预热成功','OK','Information')|Out-Null}
+  $ps=[powershell]::Create()
+  [void]$ps.AddScript({
+   param($port,$body)
+   $ErrorActionPreference='Stop'
+   Invoke-RestMethod "http://127.0.0.1:$port/api/accounts/warmup" -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 240
+  }).AddArgument([int]$script:Port).AddArgument([string]$payload)
+  $script:WarmupJob=@{PowerShell=$ps;Async=$ps.BeginInvoke();Tag=$tag}
+  Trace-WidgetSwitch 'warmup_async_started' $tag 'ui_thread_free'
+  if($null-eq$script:WarmupPollTimer){
+   $script:WarmupPollTimer=New-Object Windows.Threading.DispatcherTimer
+   $script:WarmupPollTimer.Interval=[TimeSpan]::FromMilliseconds(250)
+   $script:WarmupPollTimer.Add_Tick({Complete-WarmupJob})
+  }
+  $script:WarmupPollTimer.Start()
  }catch{
   $err=Get-ApiErrorMessage $_
   Trace-WidgetSwitch 'warmup_failed' $tag $err
   $log='';if($null-ne$script:Status-and$script:Status.PSObject.Properties['warmupLogPath']){$log=[string]$script:Status.warmupLogPath}
   $extra=if($log){"`n`n日志：$log"}else{''}
   $script:ModalInProgress=$true
-  [Windows.MessageBox]::Show($owner,"额度预热失败：`n$err$extra",'Codex Companion','OK','Error')|Out-Null
+  [Windows.MessageBox]::Show($Window,"额度预热失败：`n$err$extra",'Codex Companion','OK','Error')|Out-Null
+ }finally{
+  # 异步已发起时由 Complete-WarmupJob 负责解锁；只有同步失败才在这里收尾。
+  if($null-eq$script:WarmupJob){$script:WarmupInProgress=$false}
+  $script:ModalInProgress=$false
+  [Windows.Input.Mouse]::OverrideCursor=$null
+ }
+}
+function Complete-WarmupJob{
+ $job=$script:WarmupJob
+ if($null-eq$job){if($null-ne$script:WarmupPollTimer){$script:WarmupPollTimer.Stop()};return}
+ if(-not $job.Async.IsCompleted){return}
+ $script:WarmupPollTimer.Stop()
+ $script:WarmupJob=$null
+ $result=$null;$err=''
+ try{
+  $out=$job.PowerShell.EndInvoke($job.Async)
+  if($job.PowerShell.Streams.Error.Count-gt0){$err=($job.PowerShell.Streams.Error|ForEach-Object{[string]$_.Exception.Message}) -join '; '}
+  if($out -and $out.Count-gt0){$result=$out[0]}
+ }catch{$err=$_.Exception.Message}
+ finally{$job.PowerShell.Dispose()}
+ try{
+  if($result-and-not $err){
+   Trace-WidgetSwitch 'warmup_request_response' $job.Tag ("ok=$($result.ok) skipped=$($result.skipped) started=$($result.started) reason=$($result.reason) msg=$($result.message)")
+   Update-Widget
+   $msg=[string]$result.message
+   if($null-ne$result.logPath-and$result.ok-ne$true){$msg="$msg`n`n日志：$($result.logPath)"}
+   $script:ModalInProgress=$true
+   if($result.ok-eq$false){[Windows.MessageBox]::Show($Window,$msg,'预热没有成功','OK','Error')|Out-Null}
+   elseif($result.skipped-eq$true){[Windows.MessageBox]::Show($Window,$msg,'预热已跳过','OK','Information')|Out-Null}
+   else{[Windows.MessageBox]::Show($Window,$msg,'预热成功','OK','Information')|Out-Null}
+  }else{
+   if(-not $err){$err='预热请求没有返回结果'}
+   Trace-WidgetSwitch 'warmup_failed' $job.Tag $err
+   $log='';if($null-ne$script:Status-and$script:Status.PSObject.Properties['warmupLogPath']){$log=[string]$script:Status.warmupLogPath}
+   $extra=if($log){"`n`n日志：$log"}else{''}
+   $script:ModalInProgress=$true
+   [Windows.MessageBox]::Show($Window,"额度预热失败：`n$err$extra",'Codex Companion','OK','Error')|Out-Null
+  }
  }finally{$script:ModalInProgress=$false;$script:WarmupInProgress=$false;[Windows.Input.Mouse]::OverrideCursor=$null}
 }
 function New-DetailBody($status){
@@ -723,12 +766,16 @@ if($SelfTest){
   # 这两次切换会重建面板；卡片计数仍按"首次构建"统计，别让自测动作把自己的断言带偏。
   $script:UpdateCardsBuilt=1;$script:SwitchableCardsBuilt=1;$script:SwitchGestureCardsBuilt=1;$script:LoginExpiredCardsBuilt=1
  }
- [pscustomobject]@{ScaledBoundsPass=$scaledBoundsPass;InsideEdgeClickKeepsPanel=$insideClickKeepsPanel;SingleClickKeepsPanel=$singleClickKeepsPanel;DoubleClickInvokesSwitch=$doubleClickInvokesSwitch;DpiScale=[Windows.PresentationSource]::FromVisual($script:Detail).CompositionTarget.TransformToDevice.M11}|ConvertTo-Json -Compress
-[pscustomobject]@{AccountsFromApi=@($script:Status.accounts).Count;CardsBuilt=@($stackForTest.Children).Count;RefreshKeptWindow=$refreshKeptWindow;RefreshKeptCards=$refreshKeptCards;LoginExpiredCards=$script:LoginExpiredCardsBuilt;SwitchableCards=$script:SwitchableCardsBuilt;SwitchGestureCards=$script:SwitchGestureCardsBuilt;SwitchButtonCards=$script:SwitchButtonCardsBuilt;SwitchButtonInvocations=$script:SwitchButtonInvocations;UpdateBadgeHidden=$badgeHiddenWithoutUpdate;UpdateBadgeShown=$badgeShownWithUpdate;UpdateBadgeClicks=$badgeClickInvocations;UpdateCards=$script:UpdateCardsBuilt;PanelHeight=[Math]::Round($script:Detail.Height,1);TimeModeToggle=$timeModeTogglePass;AccountOrderIds=$orderedIds;AccountOrderPass=$accountOrderPass;VisibleOrderPass=$visibleOrderPass;VisibleNames=(@($visibleNames)-join'|');TopmostRestored=$topmostRestored;NoFocusSteal=$noFocusSteal;RuntimeErrors=$Error.Count;Errors=@($Error|ForEach-Object{$_.InvocationInfo.PositionMessage+' :: '+$_.Exception.Message})}|ConvertTo-Json -Compress -Depth 3
+ # 可证伪：预热请求必须在后台 runspace 发起，UI 线程不能有同步 210 秒等待（否则窗口卡成「未响应」）。
+ $warmupSrc=[string]${function:Warmup-WidgetAccount}
+ $completeSrc=[string]${function:Complete-WarmupJob}
+ $warmupAsyncPass=($warmupSrc-match'BeginInvoke')-and($warmupSrc-notmatch'Invoke-RestMethod\s+"http://127\.0\.0\.1:\$script:Port/api/accounts/warmup"')-and($completeSrc-match'EndInvoke')-and($completeSrc-match'IsCompleted')
+ [pscustomobject]@{ScaledBoundsPass=$scaledBoundsPass;InsideEdgeClickKeepsPanel=$insideClickKeepsPanel;SingleClickKeepsPanel=$singleClickKeepsPanel;DoubleClickInvokesSwitch=$doubleClickInvokesSwitch;WarmupAsyncPass=$warmupAsyncPass;DpiScale=[Windows.PresentationSource]::FromVisual($script:Detail).CompositionTarget.TransformToDevice.M11}|ConvertTo-Json -Compress
+[pscustomobject]@{AccountsFromApi=@($script:Status.accounts).Count;CardsBuilt=@($stackForTest.Children).Count;RefreshKeptWindow=$refreshKeptWindow;RefreshKeptCards=$refreshKeptCards;LoginExpiredCards=$script:LoginExpiredCardsBuilt;SwitchableCards=$script:SwitchableCardsBuilt;SwitchGestureCards=$script:SwitchGestureCardsBuilt;SwitchButtonCards=$script:SwitchButtonCardsBuilt;SwitchButtonInvocations=$script:SwitchButtonInvocations;UpdateBadgeHidden=$badgeHiddenWithoutUpdate;UpdateBadgeShown=$badgeShownWithUpdate;UpdateBadgeClicks=$badgeClickInvocations;UpdateCards=$script:UpdateCardsBuilt;PanelHeight=[Math]::Round($script:Detail.Height,1);TimeModeToggle=$timeModeTogglePass;AccountOrderIds=$orderedIds;AccountOrderPass=$accountOrderPass;VisibleOrderPass=$visibleOrderPass;VisibleNames=(@($visibleNames)-join'|');WarmupAsyncPass=$warmupAsyncPass;TopmostRestored=$topmostRestored;NoFocusSteal=$noFocusSteal;RuntimeErrors=$Error.Count;Errors=@($Error|ForEach-Object{$_.InvocationInfo.PositionMessage+' :: '+$_.Exception.Message})}|ConvertTo-Json -Compress -Depth 3
 Close-Detail
 $Window.Close()
 try{$script:Mutex.ReleaseMutex()}catch{}
-if($Error.Count -gt 0 -or -not$refreshKeptWindow -or -not$refreshKeptCards -or -not$insideClickKeepsPanel -or -not$singleClickKeepsPanel -or -not$doubleClickInvokesSwitch -or -not$timeModeTogglePass -or -not$accountOrderPass -or -not$visibleOrderPass -or -not$topmostRestored -or -not$noFocusSteal -or -not$badgeHiddenWithoutUpdate -or -not$badgeShownWithUpdate -or $badgeClickInvocations -ne 1 -or $script:UpdateCardsBuilt -ne 1){throw 'Widget self-test failed'}
+if($Error.Count -gt 0 -or -not$refreshKeptWindow -or -not$refreshKeptCards -or -not$insideClickKeepsPanel -or -not$singleClickKeepsPanel -or -not$doubleClickInvokesSwitch -or -not$timeModeTogglePass -or -not$accountOrderPass -or -not$visibleOrderPass -or -not$warmupAsyncPass -or -not$topmostRestored -or -not$noFocusSteal -or -not$badgeHiddenWithoutUpdate -or -not$badgeShownWithUpdate -or $badgeClickInvocations -ne 1 -or $script:UpdateCardsBuilt -ne 1){throw 'Widget self-test failed'}
  exit
 }
 $TopmostTimer=New-Object Windows.Threading.DispatcherTimer

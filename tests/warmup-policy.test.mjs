@@ -94,7 +94,7 @@ test('widget lets a full-quota account warm up even with a stale reset timestamp
   assert.match(widget, /\[Windows\.MessageBox\]::Show\(\$advice\.Text,'预热已跳过','OK','Information'\)|\$script:ModalInProgress=\$true[\s\S]{0,120}预热已跳过/);
   assert.match(widget, /if\(\$used-le 0\)/);
   assert.match(widget, /额度满格 · 点预热核对窗口/);
-  assert.match(widget, /-TimeoutSec 210/);
+  assert.match(widget, /-TimeoutSec 240/);
   assert.match(widget, /\$result\.ok-eq\$false/);
   assert.match(widget, /预热没有成功/);
   assert.doesNotMatch(widget, /让 5 小时额度窗口从现在开始计时/);
@@ -118,7 +118,25 @@ test('widget traces every warmup step so a silent click is diagnosable', () => {
     assert.match(widget, new RegExp(`Trace-WidgetSwitch '${stage}'`), `missing trace stage: ${stage}`);
   }
   assert.match(widget, /Trace-WidgetSwitch 'warmup_confirm_result' \$tag \("result=\$choice value=\$\(\[int\]\$choice\)/);
-  assert.match(widget, /Trace-WidgetSwitch 'warmup_request_response' \$tag \("ok=\$\(\$result\.ok\)/);
+  assert.match(widget, /Trace-WidgetSwitch 'warmup_request_response' \$job\.Tag \("ok=\$\(\$result\.ok\)/);
+});
+
+test('warmup request runs off the UI thread so the widget never shows Not Responding', () => {
+  const widget = fs.readFileSync(new URL('../Quota Widget WPF.ps1', import.meta.url), 'utf8');
+  // 2026-12-05 实测：同步 Invoke-RestMethod -TimeoutSec 210 在 UI 线程等 14 秒，窗口被系统标成「未响应」。
+  // 根因收口：请求在后台 runspace（BeginInvoke）发起，界面线程只用 DispatcherTimer 轮询 IsCompleted/EndInvoke。
+  assert.match(widget, /\$ps=\[powershell\]::Create\(\)/);
+  assert.match(widget, /\.AddArgument\(\[int\]\$script:Port\)\.AddArgument\(\[string\]\$payload\)/);
+  assert.match(widget, /\$script:WarmupJob=@\{PowerShell=\$ps;Async=\$ps\.BeginInvoke\(\);Tag=\$tag\}/);
+  assert.match(widget, /function Complete-WarmupJob\{/);
+  assert.match(widget, /if\(-not \$job\.Async\.IsCompleted\)\{return\}/);
+  assert.match(widget, /\$out=\$job\.PowerShell\.EndInvoke\(\$job\.Async\)/);
+  assert.match(widget, /\$script:WarmupPollTimer\.Add_Tick\(\{Complete-WarmupJob\}\)/);
+  // UI 线程里绝不能再出现同步打预热端点的调用。
+  assert.doesNotMatch(widget, /Invoke-RestMethod "http:\/\/127\.0\.0\.1:\$script:Port\/api\/accounts\/warmup"/);
+  // 自检必须可证伪：该断言为假时整份自测直接失败。
+  assert.match(widget, /WarmupAsyncPass=\$warmupAsyncPass/);
+  assert.match(widget, /-not\$warmupAsyncPass -or -not\$topmostRestored/);
 });
 
 test('confirm dialog is shielded from the global outside-click hook so Yes is not swallowed', () => {
@@ -161,7 +179,7 @@ test('widget, server and package versions stay aligned', () => {
   const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
   const widget = fs.readFileSync(new URL('../Quota Widget WPF.ps1', import.meta.url), 'utf8');
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '1.0.71');
-  assert.match(server, /const APP_VERSION = '1\.0\.71'/);
-  assert.match(widget, /\$script:AppVersion='1\.0\.71'/);
+  assert.equal(pkg.version, '1.0.72');
+  assert.match(server, /const APP_VERSION = '1\.0\.72'/);
+  assert.match(widget, /\$script:AppVersion='1\.0\.72'/);
 });
