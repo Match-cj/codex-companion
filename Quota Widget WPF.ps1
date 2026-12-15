@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 Add-Type 'using System; using System.Runtime.InteropServices; public static class CompanionMouse { [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key); [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags); [DllImport("user32.dll", EntryPoint="GetWindowLongW")] public static extern int GetWindowLong(IntPtr hwnd, int index); [DllImport("user32.dll", EntryPoint="SetWindowLongW")] public static extern int SetWindowLong(IntPtr hwnd, int index, int value); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }'
-$script:Port=$Port; $script:AppVersion='1.0.72'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:WarmupJob=$null; $script:WarmupPollTimer=$null; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
+$script:Port=$Port; $script:AppVersion='1.0.95'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:WarmupJob=$null; $script:WarmupPollTimer=$null; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
 $mutexName=if($SelfTest){'Global\CodexCompanionQuotaWidget_v5_selftest'}else{'Global\CodexCompanionQuotaWidget_v5'}
 $script:Mutex=New-Object System.Threading.Mutex($false,$mutexName); if(-not $script:Mutex.WaitOne(0,$false)){exit}
 $Transparent=[Windows.Media.Brushes]::Transparent
@@ -18,6 +18,9 @@ $PlusBadgeBg=New-Object Windows.Media.SolidColorBrush([Windows.Media.Color]::Fro
 $PlusBadgeFg=New-Object Windows.Media.SolidColorBrush([Windows.Media.Color]::FromRgb(196,207,255))
 $UpdateBadgeBg=New-Object Windows.Media.SolidColorBrush([Windows.Media.Color]::FromRgb(47,107,222))
 $UpdateBadgeFg=[Windows.Media.Brushes]::White
+# 托管中角标（2026-12-14）：左上角紫色「托」字，跟右上角更新角标错开。
+$CaretakerBadgeBg=New-Object Windows.Media.SolidColorBrush([Windows.Media.Color]::FromRgb(124,77,196))
+$CaretakerBadgeFg=[Windows.Media.Brushes]::White
 $FreeBadgeBg=New-Object Windows.Media.SolidColorBrush([Windows.Media.Color]::FromRgb(41,75,71))
 $FreeBadgeFg=New-Object Windows.Media.SolidColorBrush([Windows.Media.Color]::FromRgb(169,243,221))
 $ProBadgeBg=New-Object Windows.Media.SolidColorBrush([Windows.Media.Color]::FromRgb(77,57,24))
@@ -195,6 +198,23 @@ $updateBadgeHandler={param($sender,$eventArgs)$eventArgs.Handled=$true;Update-Co
 $script:UpdateBadge.Add_PreviewMouseLeftButtonDown($updateBadgeHandler)
 if($SelfTest){$script:TestUpdateHandler=$updateBadgeHandler}
 $Root.Children.Add($script:UpdateBadge)|Out-Null
+# 托管中角标：左上角紫色小方块写「托」，只在托管生效时段内显示。
+$script:CaretakerBadge=New-Object Windows.Controls.Border
+$script:CaretakerBadge.Width=15;$script:CaretakerBadge.Height=15;$script:CaretakerBadge.CornerRadius=7.5
+$script:CaretakerBadge.Background=$CaretakerBadgeBg;$script:CaretakerBadge.BorderBrush=$Disc;$script:CaretakerBadge.BorderThickness=1
+$script:CaretakerBadge.HorizontalAlignment='Left';$script:CaretakerBadge.VerticalAlignment='Top';$script:CaretakerBadge.Margin='3,3,0,0'
+$script:CaretakerBadge.Visibility='Collapsed'
+$script:CaretakerBadgeText=New-Text '托' 10 $CaretakerBadgeFg -bold
+$script:CaretakerBadgeText.HorizontalAlignment='Center';$script:CaretakerBadgeText.VerticalAlignment='Center'
+$script:CaretakerBadge.Child=$script:CaretakerBadgeText
+$script:CaretakerBadge.ToolTip='托管生效中：会自动推进任务、用尽额度时接力切号，期间可能抢鼠标/置顶 Codex。手动开=立即全天；到点自动开的才是夜间托管。'
+$Root.Children.Add($script:CaretakerBadge)|Out-Null
+function Update-CaretakerBadge($status){
+ if($null-eq$script:CaretakerBadge){return}
+ $active=$false
+ if($null-ne$status -and $null-ne$status.config -and $status.config.PSObject.Properties['caretakerActive']){$active=[bool]$status.config.caretakerActive}
+ $script:CaretakerBadge.Visibility=if($active){'Visible'}else{'Collapsed'}
+}
 function Set-Arc($r){if($r-le 0){$Arc.Data=$null;return};$c=36;$radius=28;$start=-90;$end=$start+(3.599*[Math]::Min(99.9,$r));$a1=$start*[Math]::PI/180;$a2=$end*[Math]::PI/180;$p1=New-Object Windows.Point -ArgumentList ($c+$radius*[Math]::Cos($a1)),($c+$radius*[Math]::Sin($a1));$p2=New-Object Windows.Point -ArgumentList ($c+$radius*[Math]::Cos($a2)),($c+$radius*[Math]::Sin($a2));$g=New-Object Windows.Media.StreamGeometry;$ctx=$g.Open();$ctx.BeginFigure($p1,$false,$false);$ctx.ArcTo($p2,(New-Object Windows.Size -ArgumentList $radius,$radius),0,(($end-$start)-gt 180),[Windows.Media.SweepDirection]::Clockwise,$true,$false);$ctx.Close();$g.Freeze();$Arc.Data=$g}
 function Restore-UpdateBadge{
  # 点更新失败后不能把小圆点藏起来：留着它，用户才知道还能再试。
@@ -216,7 +236,7 @@ function Update-UpdateBadge($status){
  }
  if($null-ne$script:VersionItem){$script:VersionItem.Header="Codex Companion v$script:AppVersion"}
 }
-function Update-Widget{$script:Status=Get-Status;Update-UpdateBadge $script:Status;$runningCount=@(Get-RunningTasks $script:Status).Count;$tip="Codex Companion`n运行中对话：$runningCount（含自动接管）";if($null-ne$script:UpdateInfo-and$script:UpdateInfo.available){$tip+="`n有新版本 v$($script:UpdateInfo.latest)，点右上角 ↑ 更新"};$Window.ToolTip=$tip;$a=$script:Status.accounts|Where-Object{$_.is_active}|Select-Object -First 1;if(Test-LoginExpired $a){$Number.Text='!';$Number.Foreground=$Red;$Arc.Data=$null;return};$r=Get-Remaining $a 'primary';if($null-eq$r){$r=Get-Remaining $a 'secondary'};if($null-eq$r){$Number.Text='--';$Arc.Data=$null;return};$color=Get-Color $r;$Number.Text=[string]$r;$Number.Foreground=$color;$Arc.Stroke=$color;Set-Arc $r}
+function Update-Widget{$script:Status=Get-Status;Update-UpdateBadge $script:Status;Update-CaretakerBadge $script:Status;$runningCount=@(Get-RunningTasks $script:Status).Count;$tip="Codex Companion`n运行中对话：$runningCount（含自动接管）";if($null-ne$script:Status-and$null-ne$script:Status.config-and[bool]$script:Status.config.caretakerActive){$tip+="`n🟣 托管生效中（手动立即 / 夜间定时）"};if($null-ne$script:UpdateInfo-and$script:UpdateInfo.available){$tip+="`n有新版本 v$($script:UpdateInfo.latest)，点右上角 ↑ 更新"};$Window.ToolTip=$tip;$a=$script:Status.accounts|Where-Object{$_.is_active}|Select-Object -First 1;if(Test-LoginExpired $a){$Number.Text='!';$Number.Foreground=$Red;$Arc.Data=$null;return};$r=Get-Remaining $a 'primary';if($null-eq$r){$r=Get-Remaining $a 'secondary'};if($null-eq$r){$Number.Text='--';$Arc.Data=$null;return};$color=Get-Color $r;$Number.Text=[string]$r;$Number.Foreground=$color;$Arc.Stroke=$color;Set-Arc $r}
 function Close-Detail([switch]$Force){if($script:SwitchInProgress -and -not$Force){return};if($null-ne$script:Detail){$d=$script:Detail;$script:Detail=$null;$script:DetailClosedAt=[DateTime]::UtcNow;try{$d.Close()}catch{}}}
 # 点一下就拿最新额度：通知后台强制刷新（请求秒回），界面每 1.5 秒看一次进度。
 # 刷新完成只原地换面板里的内容，不再关闭/重开窗口：那样会闪一下、抢焦点，还会把双击切换拆成两次单击。
@@ -326,17 +346,18 @@ function Close-WidgetNotice{
  if($null-ne$script:NoticeWindow){$script:NoticeWindow.Close();$script:NoticeWindow=$null}
 }
 function Hide-FromTaskSwitcher($w){try{if($null-eq$w){return};$h=(New-Object Windows.Interop.WindowInteropHelper($w)).Handle;if($h-eq[IntPtr]::Zero){return};$ex=[CompanionMouse]::GetWindowLong($h,-20);[CompanionMouse]::SetWindowLong($h,-20,($ex -bor 0x80))|Out-Null}catch{}}
-function Show-WidgetNotice([string]$message,[double]$seconds=5){
+function Show-WidgetNotice([string]$message,[double]$seconds=5,[string]$titleText='Codex Companion · 账号切换成功',[string]$accent='green'){
  Close-WidgetNotice
+ $accentBrush=if($accent-eq'red'){$Red}elseif($accent-eq'yellow'){$Yellow}elseif($accent-eq'purple'){$CaretakerBadgeBg}else{$Green}
  $toast=New-Object Windows.Window
  $toast.WindowStyle='None';$toast.ResizeMode='NoResize';$toast.AllowsTransparency=$true
  $toast.Background=$Transparent;$toast.ShowInTaskbar=$false;$toast.ShowActivated=$false
  $toast.Topmost=$true;$toast.Width=360;$toast.SizeToContent='Height'
  $border=New-Object Windows.Controls.Border
- $border.Background=$Disc;$border.BorderBrush=$Green;$border.BorderThickness=1;$border.CornerRadius=12;$border.Padding=16
+ $border.Background=$Disc;$border.BorderBrush=$accentBrush;$border.BorderThickness=1;$border.CornerRadius=12;$border.Padding=16
  $stack=New-Object Windows.Controls.StackPanel
  $title=New-Object Windows.Controls.TextBlock
- $title.Text='Codex Companion · 账号切换成功';$title.Foreground=$Green;$title.FontWeight='SemiBold';$title.FontSize=14
+ $title.Text=$titleText;$title.Foreground=$accentBrush;$title.FontWeight='SemiBold';$title.FontSize=14
  $body=New-Object Windows.Controls.TextBlock
  $body.Text=$message;$body.Foreground=$White;$body.FontSize=13;$body.TextWrapping='Wrap';$body.Margin='0,8,0,0'
  $stack.Children.Add($title)|Out-Null;$stack.Children.Add($body)|Out-Null
@@ -350,6 +371,47 @@ function Show-WidgetNotice([string]$message,[double]$seconds=5){
  $script:NoticeTimer=New-Object Windows.Threading.DispatcherTimer
  $script:NoticeTimer.Interval=[TimeSpan]::FromSeconds([Math]::Max(0.1,$seconds))
  $script:NoticeTimer.Add_Tick({Close-WidgetNotice});$script:NoticeTimer.Start()
+}
+# 同款右下角卡片式确认框（2026-12-15）：替代系统 MessageBox，延续底色/点缀色。
+# 自测里不弹窗、直接返回 true，避免自动化被模态卡住。
+function Show-WidgetConfirm([string]$message,[string]$titleText='Codex Companion',[string]$okText='确定',[string]$accent='green'){
+ if($SelfTest){$script:WidgetConfirmResult=$true;return $true}
+ $accentBrush=if($accent-eq'red'){$Red}elseif($accent-eq'yellow'){$Yellow}elseif($accent-eq'purple'){$CaretakerBadgeBg}else{$Green}
+ $dlg=New-Object Windows.Window
+ $dlg.WindowStyle='None';$dlg.ResizeMode='NoResize';$dlg.AllowsTransparency=$true
+ $dlg.Background=$Transparent;$dlg.ShowInTaskbar=$false;$dlg.ShowActivated=$false
+ $dlg.Topmost=$true;$dlg.Width=380;$dlg.SizeToContent='Height';$dlg.WindowStartupLocation='Manual'
+ $border=New-Object Windows.Controls.Border
+ $border.Background=$Disc;$border.BorderBrush=$accentBrush;$border.BorderThickness=1;$border.CornerRadius=12;$border.Padding=16
+ $stack=New-Object Windows.Controls.StackPanel
+ $title=New-Object Windows.Controls.TextBlock
+ $title.Text=$titleText;$title.Foreground=$accentBrush;$title.FontWeight='SemiBold';$title.FontSize=14
+ $body=New-Object Windows.Controls.TextBlock
+ $body.Text=$message;$body.Foreground=$White;$body.FontSize=13;$body.TextWrapping='Wrap';$body.Margin='0,8,0,0'
+ $row=New-Object Windows.Controls.StackPanel;$row.Orientation='Horizontal';$row.HorizontalAlignment='Right';$row.Margin='0,14,0,0'
+ $btnOk=New-Object Windows.Controls.Button
+ $btnOk.Content=$okText;$btnOk.Background=$accentBrush;$btnOk.Foreground=$Disc;$btnOk.FontWeight='SemiBold'
+ $btnOk.Padding='14,6';$btnOk.Margin='0,0,8,0';$btnOk.BorderThickness=0;$btnOk.Cursor='Hand'
+ $btnCancel=New-Object Windows.Controls.Button
+ $btnCancel.Content='取消';$btnCancel.Background=$CardBrush;$btnCancel.Foreground=$White
+ $btnCancel.Padding='14,6';$btnCancel.BorderThickness=0;$btnCancel.Cursor='Hand'
+ $script:WidgetConfirmResult=$false
+ $script:WidgetConfirmWindow=$dlg
+ $btnOk.Add_Click({$script:WidgetConfirmResult=$true;$script:WidgetConfirmWindow.Close()})
+ $btnCancel.Add_Click({$script:WidgetConfirmResult=$false;$script:WidgetConfirmWindow.Close()})
+ $row.Children.Add($btnOk)|Out-Null;$row.Children.Add($btnCancel)|Out-Null
+ $stack.Children.Add($title)|Out-Null;$stack.Children.Add($body)|Out-Null;$stack.Children.Add($row)|Out-Null
+ $border.Child=$stack;$dlg.Content=$border
+ $dlg.Add_Loaded({
+  try{
+   $area=Get-WidgetMonitorWorkArea
+   $script:WidgetConfirmWindow.Left=[Math]::Max($area.Left,$area.Right-$script:WidgetConfirmWindow.ActualWidth-16)
+   $script:WidgetConfirmWindow.Top=[Math]::Max($area.Top,$area.Bottom-$script:WidgetConfirmWindow.ActualHeight-16)
+   Hide-FromTaskSwitcher $script:WidgetConfirmWindow
+  }catch{}
+ })
+ $dlg.ShowDialog()|Out-Null
+ return $script:WidgetConfirmResult
 }
 function Update-Companion([switch]$Confirmed){
  if($script:Updating){
@@ -475,7 +537,7 @@ function Warmup-WidgetAccount($accountId,$accountName){
  if($advice.Skip){
   Trace-WidgetSwitch 'warmup_skipped_by_advice' $tag ([string]$advice.Text)
   $script:ModalInProgress=$true
-  try{[Windows.MessageBox]::Show($advice.Text,'预热已跳过','OK','Information')|Out-Null}
+  try{Show-WidgetNotice ([string]$advice.Text) 8 '预热已跳过' 'yellow'}
   finally{$script:ModalInProgress=$false}
   return
  }
@@ -485,11 +547,10 @@ function Warmup-WidgetAccount($accountId,$accountName){
   # 模态期间必须挡住全局鼠标钩子：否则在确认框上点「是」会被 OutsideTimer 当成面板外点击，
   # 触发 Close-Detail 连带把 MessageBox 打成 No（2026-12-05 16:02 实测，trace 同秒留痕）。
   $script:ModalInProgress=$true
-  $owner=if($null-ne$script:Detail -and $script:Detail.IsVisible){$script:Detail}else{$Window}
-  $choice=[Windows.MessageBox]::Show($owner,"确定预热【${accountName}】吗？`n`n$($advice.Text)`n`n会消耗极少量额度；预热后会核对 5 小时窗口有没有真的从现在开始，不会假装成功。",'确认预热额度',[Windows.MessageBoxButton]::YesNo,[Windows.MessageBoxImage]::Information)
+  $choice=Show-WidgetConfirm "确定预热【${accountName}】吗？`n`n$($advice.Text)`n`n会消耗极少量额度；预热后会核对 5 小时窗口有没有真的从现在开始，不会假装成功。" '确认预热额度' '开始预热' 'green'
   Trace-WidgetSwitch 'warmup_confirm_result' $tag ("result=$choice value=$([int]$choice) type=$($choice.GetType().FullName)")
   $script:ModalInProgress=$false
-  if($choice-ne[Windows.MessageBoxResult]::Yes){Trace-WidgetSwitch 'warmup_cancelled' $tag ([string]$choice);return}
+  if(-not $choice){Trace-WidgetSwitch 'warmup_cancelled' $tag ([string]$choice);return}
   [Windows.Input.Mouse]::OverrideCursor=[Windows.Input.Cursors]::Wait
   $payload=@{id=$accountId;confirm=$true}|ConvertTo-Json -Compress
   # 后台最长要等 Codex 210 秒。旧版在 UI 线程同步等，实测 14 秒把窗口卡成「未响应」。
@@ -515,7 +576,7 @@ function Warmup-WidgetAccount($accountId,$accountName){
   $log='';if($null-ne$script:Status-and$script:Status.PSObject.Properties['warmupLogPath']){$log=[string]$script:Status.warmupLogPath}
   $extra=if($log){"`n`n日志：$log"}else{''}
   $script:ModalInProgress=$true
-  [Windows.MessageBox]::Show($Window,"额度预热失败：`n$err$extra",'Codex Companion','OK','Error')|Out-Null
+  Show-WidgetNotice "额度预热失败：`n$err$extra" 12 'Codex Companion' 'red'
  }finally{
   # 异步已发起时由 Complete-WarmupJob 负责解锁；只有同步失败才在这里收尾。
   if($null-eq$script:WarmupJob){$script:WarmupInProgress=$false}
@@ -543,16 +604,16 @@ function Complete-WarmupJob{
    $msg=[string]$result.message
    if($null-ne$result.logPath-and$result.ok-ne$true){$msg="$msg`n`n日志：$($result.logPath)"}
    $script:ModalInProgress=$true
-   if($result.ok-eq$false){[Windows.MessageBox]::Show($Window,$msg,'预热没有成功','OK','Error')|Out-Null}
-   elseif($result.skipped-eq$true){[Windows.MessageBox]::Show($Window,$msg,'预热已跳过','OK','Information')|Out-Null}
-   else{[Windows.MessageBox]::Show($Window,$msg,'预热成功','OK','Information')|Out-Null}
+   if($result.ok-eq$false){Show-WidgetNotice $msg 12 '预热没有成功' 'red'}
+   elseif($result.skipped-eq$true){Show-WidgetNotice $msg 10 '预热已跳过' 'yellow'}
+   else{Show-WidgetNotice $msg 10 '预热成功' 'green'}
   }else{
    if(-not $err){$err='预热请求没有返回结果'}
    Trace-WidgetSwitch 'warmup_failed' $job.Tag $err
    $log='';if($null-ne$script:Status-and$script:Status.PSObject.Properties['warmupLogPath']){$log=[string]$script:Status.warmupLogPath}
    $extra=if($log){"`n`n日志：$log"}else{''}
    $script:ModalInProgress=$true
-   [Windows.MessageBox]::Show($Window,"额度预热失败：`n$err$extra",'Codex Companion','OK','Error')|Out-Null
+   Show-WidgetNotice "额度预热失败：`n$err$extra" 12 'Codex Companion' 'red'
   }
  }finally{$script:ModalInProgress=$false;$script:WarmupInProgress=$false;[Windows.Input.Mouse]::OverrideCursor=$null}
 }
@@ -705,6 +766,11 @@ if($SelfTest){
  $badgeShownWithUpdate=($script:UpdateBadge.Visibility-eq'Visible')
  if($null-ne$script:TestUpdateHandler){& $script:TestUpdateHandler $script:UpdateBadge ([pscustomobject]@{Handled=$false})}
  $badgeClickInvocations=$script:UpdateButtonInvocations
+ # 托管中角标（2026-12-14）：托管生效时显、关闭时隐。
+ Update-CaretakerBadge ([pscustomobject]@{config=[pscustomobject]@{caretakerActive=$true}})
+ $caretakerBadgeShown=($script:CaretakerBadge.Visibility-eq'Visible')
+ Update-CaretakerBadge ([pscustomobject]@{config=[pscustomobject]@{caretakerActive=$false}})
+ $caretakerBadgeHidden=($script:CaretakerBadge.Visibility-eq'Collapsed')
  Show-Detail
  $stackForTest=$script:Detail.Content.Child
  # 模拟一次"刷新完成"：只该替换窗口里的内容，窗口本身不能关闭重开（否则会抢焦点、拆散双击）。
@@ -771,7 +837,7 @@ if($SelfTest){
  $completeSrc=[string]${function:Complete-WarmupJob}
  $warmupAsyncPass=($warmupSrc-match'BeginInvoke')-and($warmupSrc-notmatch'Invoke-RestMethod\s+"http://127\.0\.0\.1:\$script:Port/api/accounts/warmup"')-and($completeSrc-match'EndInvoke')-and($completeSrc-match'IsCompleted')
  [pscustomobject]@{ScaledBoundsPass=$scaledBoundsPass;InsideEdgeClickKeepsPanel=$insideClickKeepsPanel;SingleClickKeepsPanel=$singleClickKeepsPanel;DoubleClickInvokesSwitch=$doubleClickInvokesSwitch;WarmupAsyncPass=$warmupAsyncPass;DpiScale=[Windows.PresentationSource]::FromVisual($script:Detail).CompositionTarget.TransformToDevice.M11}|ConvertTo-Json -Compress
-[pscustomobject]@{AccountsFromApi=@($script:Status.accounts).Count;CardsBuilt=@($stackForTest.Children).Count;RefreshKeptWindow=$refreshKeptWindow;RefreshKeptCards=$refreshKeptCards;LoginExpiredCards=$script:LoginExpiredCardsBuilt;SwitchableCards=$script:SwitchableCardsBuilt;SwitchGestureCards=$script:SwitchGestureCardsBuilt;SwitchButtonCards=$script:SwitchButtonCardsBuilt;SwitchButtonInvocations=$script:SwitchButtonInvocations;UpdateBadgeHidden=$badgeHiddenWithoutUpdate;UpdateBadgeShown=$badgeShownWithUpdate;UpdateBadgeClicks=$badgeClickInvocations;UpdateCards=$script:UpdateCardsBuilt;PanelHeight=[Math]::Round($script:Detail.Height,1);TimeModeToggle=$timeModeTogglePass;AccountOrderIds=$orderedIds;AccountOrderPass=$accountOrderPass;VisibleOrderPass=$visibleOrderPass;VisibleNames=(@($visibleNames)-join'|');WarmupAsyncPass=$warmupAsyncPass;TopmostRestored=$topmostRestored;NoFocusSteal=$noFocusSteal;RuntimeErrors=$Error.Count;Errors=@($Error|ForEach-Object{$_.InvocationInfo.PositionMessage+' :: '+$_.Exception.Message})}|ConvertTo-Json -Compress -Depth 3
+[pscustomobject]@{AccountsFromApi=@($script:Status.accounts).Count;CardsBuilt=@($stackForTest.Children).Count;RefreshKeptWindow=$refreshKeptWindow;RefreshKeptCards=$refreshKeptCards;LoginExpiredCards=$script:LoginExpiredCardsBuilt;SwitchableCards=$script:SwitchableCardsBuilt;SwitchGestureCards=$script:SwitchGestureCardsBuilt;SwitchButtonCards=$script:SwitchButtonCardsBuilt;SwitchButtonInvocations=$script:SwitchButtonInvocations;UpdateBadgeHidden=$badgeHiddenWithoutUpdate;UpdateBadgeShown=$badgeShownWithUpdate;UpdateBadgeClicks=$badgeClickInvocations;CaretakerBadgeShown=$caretakerBadgeShown;CaretakerBadgeHidden=$caretakerBadgeHidden;UpdateCards=$script:UpdateCardsBuilt;PanelHeight=[Math]::Round($script:Detail.Height,1);TimeModeToggle=$timeModeTogglePass;AccountOrderIds=$orderedIds;AccountOrderPass=$accountOrderPass;VisibleOrderPass=$visibleOrderPass;VisibleNames=(@($visibleNames)-join'|');WarmupAsyncPass=$warmupAsyncPass;TopmostRestored=$topmostRestored;NoFocusSteal=$noFocusSteal;RuntimeErrors=$Error.Count;Errors=@($Error|ForEach-Object{$_.InvocationInfo.PositionMessage+' :: '+$_.Exception.Message})}|ConvertTo-Json -Compress -Depth 3
 Close-Detail
 $Window.Close()
 try{$script:Mutex.ReleaseMutex()}catch{}
@@ -800,7 +866,36 @@ function Update-RetryMenuItem{
  }catch{}
  $script:RetryToggleBusy=$false
 }
-$script:RetryItem=New-Object Windows.Controls.MenuItem;$script:RetryItem.IsCheckable=$true;$script:RetryItem.Header='桌面端自动重试';$script:RetryItem.Add_Click({if($script:RetryToggleBusy){return};$script:RetryToggleBusy=$true;$want=[bool]$script:RetryItem.IsChecked;$body=if($want){'{"desktopRetryAutoClick":true}'}else{'{"desktopRetryAutoClick":false}'};try{Invoke-RestMethod "http://127.0.0.1:$script:Port/api/config" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 10|Out-Null;Update-Widget}catch{[Windows.MessageBox]::Show("切换失败：`n$(Get-ApiErrorMessage $_)",'Codex Companion','OK','Error')|Out-Null}finally{$script:RetryToggleBusy=$false}});if($Menu.Items.Count-ge 2){$Menu.Items.Insert(2,$script:RetryItem)|Out-Null}else{$Menu.Items.Add($script:RetryItem)|Out-Null};$Menu.Add_Opened({Update-RetryMenuItem});Update-RetryMenuItem
+$script:RetryItem=New-Object Windows.Controls.MenuItem;$script:RetryItem.IsCheckable=$true;$script:RetryItem.Header='桌面端自动重试';$script:RetryItem.Add_Click({if($script:RetryToggleBusy){return};$script:RetryToggleBusy=$true;$want=[bool]$script:RetryItem.IsChecked;$body=if($want){'{"desktopRetryAutoClick":true}'}else{'{"desktopRetryAutoClick":false}'};try{Invoke-RestMethod "http://127.0.0.1:$script:Port/api/config" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 10|Out-Null;Update-Widget;Show-WidgetNotice "自动重试已$(if($want){'开启'}else{'关闭'})。" 6 '桌面端自动重试' 'green'}catch{Show-WidgetNotice "切换失败：`n$(Get-ApiErrorMessage $_)" 10 'Codex Companion' 'red'}finally{$script:RetryToggleBusy=$false}});if($Menu.Items.Count-ge 2){$Menu.Items.Insert(2,$script:RetryItem)|Out-Null}else{$Menu.Items.Add($script:RetryItem)|Out-Null};Update-RetryMenuItem
+# 托管开关（2026-12-15）：手动开＝「托管」立即全天生效；到点自动开的才叫「夜间托管」。
+$script:CaretakerItem=$null;$script:CaretakerToggleBusy=$false
+function Update-CaretakerMenuItem{
+ if($null-eq$script:CaretakerItem){return}
+ $script:CaretakerToggleBusy=$true
+ try{
+  $st=Get-Status;$on=$false
+  if($null-ne$st-and$null-ne$st.config-and$st.config.PSObject.Properties['caretakerEnabled']){$on=[bool]$st.config.caretakerEnabled}
+  $script:CaretakerItem.IsChecked=$on
+  $script:CaretakerItem.Header="托管：$(if($on){'已开启（立即生效）'}else{'已关闭'})"
+ }catch{}
+ $script:CaretakerToggleBusy=$false
+}
+$script:CaretakerItem=New-Object Windows.Controls.MenuItem;$script:CaretakerItem.IsCheckable=$true;$script:CaretakerItem.Header='托管（立即生效）';$script:CaretakerItem.ToolTip='手动打开＝立即全天生效；想按时段自动开/关（夜间托管），去完整网页勾选「到点自动开启」。';$script:CaretakerItem.Add_Click({if($script:CaretakerToggleBusy){return};$want=[bool]$script:CaretakerItem.IsChecked;if($want){$choice=Show-WidgetConfirm '打开后立刻进入托管、全天生效：任务完成会自动往下做、额度用完自动切号，需要拿主意的自己定并记进早上报告，不会叫醒你。想按时段自动开/关（夜间托管），去完整网页勾选「到点自动开启」。确定开启吗？' '开启托管' '开启托管' 'purple';if(-not $choice){$script:CaretakerItem.IsChecked=$false;return}};$script:CaretakerToggleBusy=$true;$body=if($want){'{"caretakerEnabled":true}'}else{'{"caretakerEnabled":false}'};try{Invoke-RestMethod "http://127.0.0.1:$script:Port/api/notifications/settings" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 10|Out-Null;Update-Widget;Show-WidgetNotice "托管已$(if($want){'开启（立即生效）'}else{'关闭'})。" 7 '托管' 'purple'}catch{Show-WidgetNotice "切换失败：`n$(Get-ApiErrorMessage $_)" 10 'Codex Companion' 'red'}finally{$script:CaretakerToggleBusy=$false}});if($Menu.Items.Count-ge 3){$Menu.Items.Insert(3,$script:CaretakerItem)|Out-Null}else{$Menu.Items.Add($script:CaretakerItem)|Out-Null}
+# 自动预热开关（2026-12-15）：默认关；只预热确实空闲的号，不碰桌面窗口。
+$script:AutoWarmItem=$null;$script:AutoWarmToggleBusy=$false
+function Update-AutoWarmMenuItem{
+ if($null-eq$script:AutoWarmItem){return}
+ $script:AutoWarmToggleBusy=$true
+ try{
+  $st=Get-Status;$on=$false
+  if($null-ne$st-and$null-ne$st.config-and$st.config.PSObject.Properties['autoWarmupEnabled']){$on=[bool]$st.config.autoWarmupEnabled}
+  $script:AutoWarmItem.IsChecked=$on
+  $script:AutoWarmItem.Header="自动预热：$(if($on){'已开启'}else{'已关闭'})"
+ }catch{}
+ $script:AutoWarmToggleBusy=$false
+}
+$script:AutoWarmItem=New-Object Windows.Controls.MenuItem;$script:AutoWarmItem.IsCheckable=$true;$script:AutoWarmItem.Header='自动预热';$script:AutoWarmItem.ToolTip='只对窗口确实空闲的号发一次最小预热，提前开好 5 小时窗口；窗口计时中、正在用的号会跳过。不会关你的 Codex，也不会让额度重置更快。检查间隔可在完整页面改。';$script:AutoWarmItem.Add_Click({if($script:AutoWarmToggleBusy){return};$script:AutoWarmToggleBusy=$true;$want=[bool]$script:AutoWarmItem.IsChecked;$body=if($want){'{"autoWarmupEnabled":true}'}else{'{"autoWarmupEnabled":false}'};try{Invoke-RestMethod "http://127.0.0.1:$script:Port/api/notifications/settings" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 10|Out-Null;Update-Widget;Show-WidgetNotice "自动预热已$(if($want){'开启'}else{'关闭'})。" 7 '自动预热' 'green'}catch{Show-WidgetNotice "切换失败：`n$(Get-ApiErrorMessage $_)" 10 'Codex Companion' 'red'}finally{$script:AutoWarmToggleBusy=$false}});if($Menu.Items.Count-ge 4){$Menu.Items.Insert(4,$script:AutoWarmItem)|Out-Null}else{$Menu.Items.Add($script:AutoWarmItem)|Out-Null}
+$Menu.Add_Opened({Update-RetryMenuItem;Update-CaretakerMenuItem;Update-AutoWarmMenuItem});Update-CaretakerMenuItem;Update-AutoWarmMenuItem
 $StopMenu=New-Object Windows.Controls.MenuItem;$StopMenu.Header='中止运行中的对话';$StopMenu.Add_SubmenuOpened({$StopMenu.Items.Clear();$status=Get-Status;$running=@(Get-RunningTasks $status);if($running.Count-eq 0){$empty=New-Object Windows.Controls.MenuItem;$empty.Header='当前没有后台运行中的对话';$empty.IsEnabled=$false;$StopMenu.Items.Add($empty)|Out-Null}else{foreach($task in $running){$item=New-Object Windows.Controls.MenuItem;$item.Header="中止：$([string]$task.prompt)";$item.Tag=[string]$task.id;$item.Add_Click({param($sender,$eventArgs)try{Invoke-RestMethod "http://127.0.0.1:$script:Port/api/task/$([uri]::EscapeDataString([string]$sender.Tag))/stop" -Method Post -ContentType 'application/json' -Body '{}' -TimeoutSec 15|Out-Null;[Windows.MessageBox]::Show('已请求中止这个对话。','Codex Companion','OK','Information')|Out-Null}catch{[Windows.MessageBox]::Show("中止失败：`n$(Get-ApiErrorMessage $_)",'Codex Companion','OK','Error')|Out-Null}});$StopMenu.Items.Add($item)|Out-Null}}});$Menu.Items.Add($StopMenu)|Out-Null
 $Shutdown=New-Object Windows.Controls.MenuItem;$Shutdown.Header='退出 Companion（后台与浮窗）';$Shutdown.Add_Click({$choice=[Windows.MessageBox]::Show('确定退出 Companion 后台和浮窗吗？正在运行的后台任务可能中断。','退出 Companion','YesNo','Warning');if($choice-ne[Windows.MessageBoxResult]::Yes){return};try{Invoke-RestMethod "http://127.0.0.1:$script:Port/api/shutdown" -Method Post -ContentType 'application/json' -Body '{}' -TimeoutSec 5|Out-Null}catch{};$Window.Close()});$Menu.Items.Add($Shutdown)|Out-Null
 $OutsideTimer=New-Object Windows.Threading.DispatcherTimer;$OutsideTimer.Interval=[TimeSpan]::FromMilliseconds(60);$script:MouseWasDown=$false;$OutsideTimer.Add_Tick({$isDown=(([CompanionMouse]::GetAsyncKeyState(1)-band 0x8000)-ne 0);if($isDown-and-not$script:MouseWasDown){Handle-OutsidePointerDown ([System.Windows.Forms.Cursor]::Position)};$script:MouseWasDown=$isDown});$OutsideTimer.Start()

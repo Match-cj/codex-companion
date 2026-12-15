@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { verifyWarmupWindow, isTransientWarmupError } from '../warmup-verify.mjs';
+import { verifyWarmupWindow, isTransientWarmupError, warmupRetryDecision } from '../warmup-verify.mjs';
 
 const nowSec = 1_794_360_000;
 const now = nowSec * 1000;
@@ -47,4 +47,29 @@ test('transient network errors get a friendlier hint', () => {
   assert.equal(isTransientWarmupError(Error('预热请求超时')), true);
   assert.equal(isTransientWarmupError(Error('ECONNRESET')), true);
   assert.equal(isTransientWarmupError(Error('账号凭据不完整，无法预热。')), false);
+});
+
+test('model-at-capacity is a transient error (safe to retry a throwaway warmup)', () => {
+  assert.equal(isTransientWarmupError(Error('操作没有完成：Selected model is at capacity. Please try a different model.')), true);
+  assert.equal(isTransientWarmupError(Error('模型繁忙')), true);
+  assert.equal(isTransientWarmupError(Error('429 too many requests')), true);
+});
+
+test('warmup retries transient failures with growing delay, stops at cap', () => {
+  const busy = Error('Selected model is at capacity');
+  const first = warmupRetryDecision(busy, { attempt: 1 });
+  assert.equal(first.retry, true);
+  assert.equal(first.attempt, 2);
+  assert.equal(first.delayMs, 2500);
+  const second = warmupRetryDecision(busy, { attempt: 2 });
+  assert.equal(second.retry, true);
+  assert.equal(second.delayMs, 5000);
+  const third = warmupRetryDecision(busy, { attempt: 3 });
+  assert.equal(third.retry, false, '第三次失败后不再重试');
+  assert.equal(third.delayMs, 0);
+});
+
+test('permanent warmup errors are never retried', () => {
+  const permanent = Error('这个账号的周额度已经耗尽，不能预热。');
+  assert.equal(warmupRetryDecision(permanent, { attempt: 1 }).retry, false);
 });

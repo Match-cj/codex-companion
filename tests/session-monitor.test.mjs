@@ -45,6 +45,7 @@ function monitorContext() {
   const c = { path, fs: fsp, Buffer, Date, console, config: {}, notices: [], topics: [], titles: new Map(), sessionActivities: new Map(),
     codexSessionIdentities: new Map(), codexSessionKinds: new Map(), codexSessionOffsets: new Map(), codexSessionRewrites: new Map(), codexSessionPartials: new Map(), codexSessionContextStats: new Map(), codexSessionImagePaths: new Map(), codexSessionHtmlPaths: new Map(), codexSessionMonitorStartedAt: Date.now(),
     observeSessionActivity() {}, desktopTakeoverIds: () => [], finishDesktopTakeover: async () => {},
+    crossReviewReady: () => false, desktopReviewPrompts: new Map(),
     announceDesktopConversation: async id => c.topics.push(id), completionNotice: async value => value,
     notifyTurnResult: async (notice, result) => c.notices.push({ notice, result }) };
   vm.createContext(c);

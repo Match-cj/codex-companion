@@ -36,7 +36,7 @@ test('bounded reading, directory containment, disabled relay, duplicate content 
 test('backend relay uses current completed final message, not commentary or previous turns',async()=>{
   const source=await fs.readFile(new URL('../server.mjs',import.meta.url),'utf8');const notices=[];
   const task={id:'A',status:'running',output:'old output',turnFinalText:'old image',stopRequested:true};
-  const c={Date,tasks:new Map([['A',task]]),pendingApprovals:new Map(),trim:s=>s,dashboardLink:()=>'',completionNotice:async({body})=>body,notifyTurnResult:async(text,options)=>notices.push(options),finishDesktopTakeover:async()=>{},refreshQuotaAfterTask:async()=>{},console};
+  const c={Date,tasks:new Map([['A',task]]),pendingApprovals:new Map(),trim:s=>s,dashboardLink:()=>'',completionNotice:async({body})=>body,notifyTurnResult:async(text,options)=>notices.push(options),finishDesktopTakeover:async()=>{},refreshQuotaAfterTask:async()=>{},crossReviewIntents:new Map(),startCrossReviewIntent:()=>{},console};
   vm.createContext(c);vm.runInContext('this.Engine=class {'+source.slice(source.indexOf('  receive(line) {',source.indexOf('class CodexServer {')),source.indexOf('  respondApproval('))+'}',c);
   const engine=new c.Engine();engine.pending=new Map();engine.turns=new Map();
   const emit=(method,params)=>engine.receive(JSON.stringify({method,params:{threadId:'A',...params}}));
@@ -62,7 +62,7 @@ test('Feishu SDK upload shape and reply mapping preserve originating thread',asy
 });
 test('image relay is gated by successful mapped notice and completed-turn dedupe',async()=>{
   const source=await fs.readFile(new URL('../server.mjs',import.meta.url),'utf8');let relays=0,fresh=true,notice={ok:true,messageId:'notice'};
-  const c={config:{feishuImageRelayEnabled:true,feishuImageRelayRoot:'root'},finalImagePaths:()=>[],markCodexTurnComplete:async()=>fresh,currentQuotaText:async()=> '额度：剩余 90%',notify:async(text)=>{assert.match(text,/额度：剩余 90%/);return notice},relayFinalImages:async opts=>{relays++;assert.equal(opts.text,'final');assert.equal(opts.enabled,true)},sendFeishuResultImage:async()=>{},pushHistory:()=>{},saveConfig:async()=>{}};
+  const c={config:{feishuImageRelayEnabled:true,feishuImageRelayRoot:'root'},finalImagePaths:()=>[],markCodexTurnComplete:async()=>fresh,currentQuotaText:async()=> '额度：剩余 90%',notify:async(text)=>{assert.match(text,/额度：剩余 90%/);return notice},relayFinalImages:async opts=>{relays++;assert.equal(opts.text,'final');assert.equal(opts.enabled,true)},sendFeishuResultImage:async()=>{},pushHistory:()=>{},saveConfig:async()=>{},finishCrossReview:()=>{}};
   vm.createContext(c);vm.runInContext(source.slice(source.indexOf('async function notifyTurnResult('),source.indexOf('\n}',source.indexOf('async function notifyTurnResult('))+2),c);
   const options={taskId:'A',turnId:'turn',finalText:'final'};
   await c.notifyTurnResult('text',options);assert.equal(relays,1);

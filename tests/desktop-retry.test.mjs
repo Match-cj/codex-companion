@@ -15,6 +15,15 @@ test('desktop retry stays off unless explicitly enabled on Windows', () => {
   assert.equal(desktopRetryEnabled({ desktopRetryAutoClick: true }), expected);
 });
 
+test('托管开启时隐含启用重试器，即使自动重试开关是关的', () => {
+  const expected = process.platform === 'win32';
+  // 兜底的是「点重试推进任务」：托管开着却卡在重试界面就推不动。
+  assert.equal(desktopRetryEnabled({ caretakerEnabled: true, desktopRetryAutoClick: false }), expected);
+  assert.equal(desktopRetryEnabled({ caretakerEnabled: true }), expected);
+  // 托管没开时仍遵循用户手动开关。
+  assert.equal(desktopRetryEnabled({ caretakerEnabled: false, desktopRetryAutoClick: false }), false);
+});
+
 test('auto takeover cannot run while the click-through watcher is on', () => {
   assert.equal(desktopTakeoverAllowed({}), true);
   assert.equal(desktopTakeoverAllowed({ autoTakeoverDesktopTransient: false }), false);
@@ -73,6 +82,17 @@ test('the watcher reports how it clicked, so a mouse fallback is never silent', 
   assert.equal(desktopRetryState().hits, before.hits + 2);
 });
 
+test('hits keep the window id and visibility so three windows can be told apart', () => {
+  applyDesktopRetryEvent({ type: 'hit', window: 'ChatGPT', windowId: '0x1101', method: 'invoke', windowState: 'Normal', buttonOffscreen: false });
+  applyDesktopRetryEvent({ type: 'hit', window: 'ChatGPT', windowId: '0x2202', method: 'invoke', windowState: 'Minimized', buttonOffscreen: true });
+  const after = desktopRetryState();
+  assert.equal(after.lastWindowId, '0x2202');
+  assert.equal(after.lastWindowState, 'Minimized');
+  assert.equal(after.lastButtonOffscreen, true);
+  assert.ok(after.distinctWindowsLast60Minutes >= 2, `expected 2 distinct windows, got ${after.distinctWindowsLast60Minutes}`);
+  assert.ok(after.recentWindowIds.includes('0x1101') && after.recentWindowIds.includes('0x2202'));
+});
+
 test('skipped clicks (user is using the mouse) are counted, not treated as hits', () => {
   const before = desktopRetryState();
   applyDesktopRetryEvent({ type: 'skipped', reason: 'mouse-in-use' });
@@ -124,6 +144,33 @@ test('the watcher decides by the error text, and keeps clicking capacity errors 
   assert.doesNotMatch(watcherScript, /type = 'stalled'/);
   // The text check must run before any click is performed.
   assert.ok(watcherScript.indexOf('capacityPattern') < watcherScript.indexOf('InvokePattern'));
+});
+
+test('cooldown and click slot are per window, never one global stamp', () => {
+  // A single shared timestamp suppressed two of three windows for seconds,
+  // which is exactly the "only the front window retries" symptom.
+  assert.doesNotMatch(watcherScript, /CodexCompanionDesktopRetry\.json/, 'global click stamp must be gone');
+  assert.match(watcherScript, /\$lastClickAt = @\{\}/, 'per-window click map missing');
+  assert.match(watcherScript, /\$lastClickAt\.ContainsKey\(\$windowKey\)/, 'cooldown must be looked up per window');
+  assert.match(watcherScript, /\$lastClickAt\[\$windowKey\] = \$now/, 'cooldown must be stamped per window');
+  assert.match(watcherScript, /\$window\.Current\.NativeWindowHandle/, 'window id must come from the native handle');
+  // After a click the scan must move on quickly instead of sleeping the whole
+  // cooldown (8s) with the other windows still waiting.
+  assert.doesNotMatch(watcherScript, /Start-Sleep -Seconds \$CooldownSeconds/, 'global post-click sleep must be gone');
+  assert.match(watcherScript, /Start-Sleep -Milliseconds 800/);
+  // The hit event must carry the identity/visibility evidence for verification.
+  assert.match(watcherScript, /windowId = \$windowKey/, 'hit event missing window id');
+  assert.match(watcherScript, /windowState = \$windowState/, 'hit event missing visibility');
+  assert.match(watcherScript, /buttonOffscreen = \$buttonOffscreen/);
+});
+
+test('parent start-time tolerance tolerates node startup delay', () => {
+  // node derives ParentStartTime via Date.now() - process.uptime(), which is
+  // when the runtime became ready, not when the OS created the process. It is
+  // seconds later than Get-Process.StartTime. A 5s tolerance made every
+  // watcher exit instantly and disabled retry in a 10s restart loop.
+  assert.match(watcherScript, /TotalSeconds\) -gt 120/, 'parent start tolerance must be relaxed past node startup drift');
+  assert.doesNotMatch(watcherScript, /TotalSeconds\) -gt 5\)/, 'old 5s tolerance must be gone');
 });
 
 test('one unreadable window cannot abort the whole desktop scan', () => {
@@ -180,4 +227,77 @@ if($script:RetryItem.Header -notlike '*已关闭*'){throw 'Header lost state on 
   const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Sta', '-Command', script], { encoding: 'utf8', windowsHide: true, timeout: 20000 });
   assert.equal(result.status, 0, result.stderr || result.error?.message);
   assert.match(result.stdout, /PASS/);
+});
+
+// ===== 托管「确保可见」：置顶 + 滚到底 + 验证 =====
+test('watcher 支持 -EnsureVisible 且只在托管模式下置顶滚动验证', () => {
+  assert.match(watcherScript, /\[switch\]\$EnsureVisible/, 'missing EnsureVisible switch');
+  assert.match(watcherScript, /if \(\$EnsureVisible\)/, 'foreground+scroll must be gated on caretaker mode');
+  assert.match(watcherScript, /function Set-WindowForeground/);
+  assert.match(watcherScript, /function Scroll-WindowToBottom/);
+  assert.match(watcherScript, /SetForegroundWindow\(\$handle\)/, 'must raise the window');
+  assert.match(watcherScript, /SetScrollPercent\(\$ScrollNoScroll, 100\)/, 'must scroll to bottom');
+  // 托管模式权限最大：置顶/滚动不再等鼠标停放（鼠标在补点后仍会归位）
+  assert.doesNotMatch(watcherScript, /if \(Test-MouseParked\)/, 'must not gate foreground/scroll on parked mouse');
+  assert.match(watcherScript, /SetCursorPos\(\$parked2\.X, \$parked2\.Y\)/, 'pointer must be restored after fallback click');
+  // 点击后验证按钮是否消失
+  assert.match(watcherScript, /verified = /);
+  assert.match(watcherScript, /stillThere/);
+  assert.match(watcherScript, /mouse-fallback/, 'must retry with real click when Invoke no-ops');
+});
+
+test('watcher 绝不永久置顶（无 HWND_TOPMOST / WS_EX_TOPMOST）', () => {
+  assert.doesNotMatch(watcherScript, /HWND_TOPMOST/);
+  assert.doesNotMatch(watcherScript, /0x00000008/);
+});
+
+test('desktop-retry 记录并暴露置顶/滚动/验证字段', () => {
+  const before = desktopRetryState();
+  assert.equal(typeof before.foregroundedHits, 'number');
+  assert.equal(typeof before.verifiedGone, 'number');
+  applyDesktopRetryEvent({ type: 'hit', window: 'Codex', windowId: '42', method: 'invoke+mouse-fallback',
+    foreground: true, scrolled: 2, visibilityGuard: 'parked', verified: 'gone' });
+  const after = desktopRetryState();
+  assert.equal(after.lastForeground, true);
+  assert.equal(after.lastScrolled, 2);
+  assert.equal(after.lastVisibilityGuard, 'parked');
+  assert.equal(after.lastVerified, 'gone');
+  assert.equal(after.foregroundedHits, before.foregroundedHits + 1);
+  assert.equal(after.verifiedGone, before.verifiedGone + 1);
+  assert.match(after.lastMethod, /mouse-fallback/);
+});
+
+// ===== 托管「抢鼠标」：去护栏 + 防睡眠 + 锁屏检测 =====
+test('watcher 托管模式无条件置顶滚动，不再等鼠标停放', () => {
+  assert.match(watcherScript, /\[Companion\.Win\]::SetThreadExecutionState\(\$ExecutionAwake\)/, 'must keep system awake');
+  assert.match(watcherScript, /function Test-SessionLocked/, 'must detect locked workstation');
+  // 护栏已去掉：置顶段不再调用 Test-MouseParked（仅在补点兜底里保留）
+  const foregroundBlock = watcherScript.slice(
+    watcherScript.indexOf('if ($EnsureVisible) {', watcherScript.indexOf('$visibilityGuard = ')),
+    watcherScript.indexOf('$invoked = $false')
+  );
+  assert.doesNotMatch(foregroundBlock, /Test-MouseParked/, 'foreground/scroll must NOT wait for parked mouse');
+  assert.match(foregroundBlock, /visibilityGuard = 'caretaker-force'/);
+  assert.match(foregroundBlock, /Set-WindowForeground -window \$window/);
+  assert.match(foregroundBlock, /Scroll-WindowToBottom -window \$window/);
+  // 补点兜底：托管模式直接取当前鼠标位，不停下来等
+  assert.match(watcherScript, /if \(\$EnsureVisible\) \{ \$parked2 = Get-CursorPos \}/);
+});
+
+test('desktop-retry 记录保活/锁屏状态，锁屏发生计数且当前锁屏可查', () => {
+  const before = desktopRetryState();
+  assert.equal(typeof before.keepAwake, 'boolean');
+  assert.equal(typeof before.sessionLocked, 'boolean');
+  applyDesktopRetryEvent({ type: 'session', keepAwake: true });
+  assert.equal(desktopRetryState().keepAwake, true);
+  applyDesktopRetryEvent({ type: 'session', locked: true });
+  assert.equal(desktopRetryState().sessionLocked, true);
+  assert.equal(desktopRetryState().lockEvents, before.lockEvents + 1);
+  // 重复锁屏上报不重复计数
+  applyDesktopRetryEvent({ type: 'session', locked: true });
+  assert.equal(desktopRetryState().lockEvents, before.lockEvents + 1);
+  // 解锁后当前状态翻转但累计不清零
+  applyDesktopRetryEvent({ type: 'session', locked: false });
+  assert.equal(desktopRetryState().sessionLocked, false);
+  assert.equal(desktopRetryState().lockEvents, before.lockEvents + 1);
 });

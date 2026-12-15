@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { warmupDecision, describeWarmupWindow, windowStart } from '../warmup-policy.mjs';
+import { warmupDecision, autoWarmupDecision, describeWarmupWindow, windowStart } from '../warmup-policy.mjs';
 
 const HOUR = 3600;
 const nowSec = 1_794_360_000;
@@ -71,9 +71,38 @@ test('window start and feedback use the real reset timestamp', () => {
   assert.match(describeWarmupWindow({}, { now }), /窗口时间还没读回来/);
 });
 
+test('live quota replaces the stale snapshot before auto warm-up decides', () => {
+  const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
+  // Must refresh from the official endpoint with force=true (skip the 4-min cache),
+  // and bail out on read failure instead of trusting the cached account.usage.
+  assert.match(server, /readNativeUsage\(entry, true\)/);
+  assert.match(server, /nativeAccountEntry\(id\)/);
+  assert.match(server, /实时额度读不到/);
+  assert.match(server, /本轮不靠旧快照放行/);
+  // A stale "window_expired" snapshot must be skipped once the LIVE value says
+  // the window is already running -- replay that exact case.
+  const stale = { primary_used_percent: 0, primary_resets_at: nowSec - 5 * 60, primary_window_minutes: 300 };
+  const live = { ...runningWindow }; // used=27, reset in 4h => genuinely running
+  assert.equal(autoWarmupDecision({ usage: stale, now, lastAt: 0, accountName: 'test-account' }).action, 'run');
+  assert.equal(autoWarmupDecision({ usage: live, now, lastAt: 0, accountName: 'test-account' }).reason, 'auto_window_running');
+  assert.equal(autoWarmupDecision({ usage: live, now, lastAt: 0, accountName: 'test-account' }).action, 'skip');
+});
+
+test('warm-up feedback never claims a new window when verification says it did not start', () => {
+  const notStarted = describeWarmupWindow(runningWindow, { now, name: 'test-account', started: false, reason: 'window_unchanged' });
+  assert.doesNotMatch(notStarted, /从这次请求开始计时/);
+  assert.match(notStarted, /没有从这次开始/);
+  assert.match(notStarted, /本来就在计时/);
+  assert.match(notStarted, /重置时间没变/);
+  const started = describeWarmupWindow(runningWindow, { now, name: 'test-account', started: true, reason: 'window_started' });
+  assert.match(started, /从这次请求开始计时/);
+  const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
+  assert.match(server, /started: verdict\.started, reason: verdict\.reason/);
+});
+
 test('both server warm-up endpoints log the decision and verify the window afterwards', () => {
   const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
-  assert.match(server, /import \{ warmupDecision \} from '\.\/warmup-policy\.mjs'/);
+  assert.match(server, /import \{[^}]*warmupDecision[^}]*\} from '\.\/warmup-policy\.mjs'/);
   assert.match(server, /import \{ verifyWarmupWindow, isTransientWarmupError \} from '\.\/warmup-verify\.mjs'/);
   assert.match(server, /const warmupLogPath = path\.join\(appDir, 'warmup\.log'\)/);
   assert.match(server, /const before=\{\.\.\.\(account\.usage\|\|\{\}\)\}/);
@@ -149,7 +178,7 @@ test('confirm dialog is shielded from the global outside-click hook so Yes is no
   assert.match(widget, /function Handle-OutsidePointerDown\(\$cursor\)\{[\s\S]{0,160}\$script:ModalInProgress\)/);
   const shown = widget.indexOf("Trace-WidgetSwitch 'warmup_confirm_shown'");
   const lock = widget.indexOf('$script:ModalInProgress=$true', shown);
-  const choice = widget.indexOf('$choice=[Windows.MessageBox]::Show($owner', shown);
+  const choice = widget.indexOf('$choice=Show-WidgetConfirm', shown);
   const unlock = widget.indexOf('$script:ModalInProgress=$false', shown);
   assert.ok(shown > 0 && lock > shown && choice > lock && unlock > choice, 'modal lock must wrap the confirm dialog');
   assert.match(widget, /\$owner=if\(\$null-ne\$script:Detail -and \$script:Detail\.IsVisible\)\{\$script:Detail\}else\{\$Window\}/);
@@ -175,11 +204,75 @@ test('dashboard states the verified result and the log path', () => {
   assert.match(dashboard, /result\.ok===false/);
 });
 
+test('auto warmup only fires on genuinely idle accounts and respects the cooldown', () => {
+  assert.equal(autoWarmupDecision({ usage: runningWindow, now, intervalMinutes: 30 }).action, 'skip');
+  assert.equal(autoWarmupDecision({ usage: runningWindow, now, intervalMinutes: 30 }).reason, 'auto_window_running');
+  const idle = { primary_used_percent: 0, secondary_used_percent: 20 };
+  assert.equal(autoWarmupDecision({ usage: idle, now, intervalMinutes: 30 }).action, 'run');
+  const throttled = autoWarmupDecision({ usage: idle, now, lastAt: now - 10 * 60000, intervalMinutes: 30, accountName: '设计二组' });
+  assert.equal(throttled.action, 'skip');
+  assert.equal(throttled.reason, 'auto_throttled');
+  assert.match(throttled.message, /20 分钟内不再重复/);
+  assert.equal(autoWarmupDecision({ usage: { ...idle, lastAt: now - 31 * 60000 }, now, lastAt: now - 31 * 60000, intervalMinutes: 30 }).action, 'run');
+  const exhausted = autoWarmupDecision({ usage: { ...idle, secondary_used_percent: 100 }, now });
+  assert.equal(exhausted.action, 'skip');
+  assert.equal(exhausted.reason, 'auto_weekly_exhausted');
+});
+
+test('auto warmup never inherits the manual-only stale-window放行 (2026-12-15 刷屏根因)', () => {
+  // 真实事故：test-account 窗口一直在计时（13:59 重置），但自动巡检读到的额度快照滞后、
+  // primary_used_percent=0（或缺失），warmupDecision 会误判成 window_running_idle 并 allow。
+  // 自动预热必须挡住这条，否则每 30 分钟白发一次请求 + 刷一条通知。
+  const staleFull = { ...runningWindow, primary_used_percent: 0 };
+  const auto = autoWarmupDecision({ usage: staleFull, now, accountName: 'test-account' });
+  assert.equal(auto.action, 'skip');
+  assert.equal(auto.reason, 'auto_window_running_idle');
+  assert.match(auto.message, /快照滞后/);
+  assert.match(auto.message, /test-account/);
+  const staleMissing = { ...runningWindow, primary_used_percent: undefined };
+  assert.equal(autoWarmupDecision({ usage: staleMissing, now }).reason, 'auto_window_running_idle');
+  // 手动预热对同一个账号仍要放行——这条修复不能影响「空账号点预热」的老逻辑。
+  assert.equal(warmupDecision(staleFull, { now }).action, 'allow');
+  assert.equal(warmupDecision(staleFull, { now }).reason, 'window_running_idle');
+});
+
+test('auto warmup stays silent when nothing actually fired (no notification spam)', () => {
+  const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
+  assert.match(server, /if \(!done\.length\) return;/);
+  assert.match(server, /没有真正发出预热就完全静默/);
+  // 跳过决策仍要逐条留痕，方便事后查账。
+  assert.match(server, /自动预热跳过 \$\{name\}：5h 已用/);
+});
+
+test('auto warmup is a guarded opt-in that never touches the desktop window', () => {
+  const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
+  const settings = fs.readFileSync(new URL('../notification-settings.mjs', import.meta.url), 'utf8');
+  const widget = fs.readFileSync(new URL('../Quota Widget WPF.ps1', import.meta.url), 'utf8');
+  const dashboard = fs.readFileSync(new URL('../dashboard.html', import.meta.url), 'utf8');
+  assert.match(server, /autoWarmupEnabled: false/);
+  assert.match(server, /async function checkAutoWarmup\(\)/);
+  assert.match(server, /autoWarmupInFlight/);
+  assert.match(server, /checkAutoWarmup\(\)\.catch/);
+  assert.match(server, /account\.is_active !== true && String\(account\.id \|\| ''\)/);
+  assert.match(server, /if \(!candidates\.length\) return;/);
+  assert.match(server, /warmupNativeAccount\(id\)/);
+  assert.match(server, /appName: '自动预热'/);
+  assert.match(settings, /autoWarmupIntervalMinutes[\s\S]{0,200}5～240/);
+  assert.match(widget, /function Show-WidgetConfirm\(/);
+  assert.match(widget, /function Show-WidgetNotice\(\[string\]\$message,\[double\]\$seconds=5,\[string\]\$titleText/);
+  assert.match(widget, /\$btnOk\.Add_Click\(\{\$script:WidgetConfirmResult=\$true/);
+  assert.match(widget, /\$script:AutoWarmItem\.IsCheckable=\$true/);
+  assert.match(widget, /\{"autoWarmupEnabled":true\}/);
+  assert.match(dashboard, /id="autoWarmupEnabled"/);
+  assert.match(dashboard, /id="autoWarmupInterval"/);
+  assert.match(dashboard, /不会让额度重置得更快/);
+});
+
 test('widget, server and package versions stay aligned', () => {
   const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
   const widget = fs.readFileSync(new URL('../Quota Widget WPF.ps1', import.meta.url), 'utf8');
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '1.0.72');
-  assert.match(server, /const APP_VERSION = '1\.0\.72'/);
-  assert.match(widget, /\$script:AppVersion='1\.0\.72'/);
+  assert.equal(pkg.version, '1.0.95');
+  assert.match(server, /const APP_VERSION = '1\.0\.95'/);
+  assert.match(widget, /\$script:AppVersion='1\.0\.95'/);
 });

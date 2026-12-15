@@ -14,6 +14,7 @@ export const appDir = process.env.CODEX_COMPANION_DATA_DIR
   : path.join(process.env.APPDATA || path.join(process.env.USERPROFILE || '', 'AppData', 'Roaming'), 'CodexCompanion');
 
 export const configPath = path.join(appDir, 'config.json');
+export const configBackupPath = path.join(appDir, 'config.backup.json');
 export const widgetSwitchTracePath = path.join(appDir, 'widget-switch-trace.jsonl');
 export const nativeAccountsPath = path.join(appDir, 'accounts.vault.json');
 export const nativeAccountsBackupPath = path.join(appDir, 'accounts.vault.backup.json');

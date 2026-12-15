@@ -121,6 +121,49 @@ export function validateNotificationSettings(data) {
     if(!Number.isInteger(data.wasteReminderMinPercent)||data.wasteReminderMinPercent<1||data.wasteReminderMinPercent>99) throw Error('防浪费剩余阈值应为 1～99 之间的整数百分比。');
     result.wasteReminderMinPercent=data.wasteReminderMinPercent;
   }
+  if(Object.hasOwn(data,'resetCreditAutoRedeem')) {
+    if(typeof data.resetCreditAutoRedeem!=='boolean') throw Error('重置卡自动使用开关格式不正确。');
+    result.resetCreditAutoRedeem=data.resetCreditAutoRedeem;
+  }
+  if(Object.hasOwn(data,'resetCreditAutoRedeemLeadMinutes')) {
+    if(!Number.isInteger(data.resetCreditAutoRedeemLeadMinutes)||data.resetCreditAutoRedeemLeadMinutes<1||data.resetCreditAutoRedeemLeadMinutes>1440) throw Error('重置卡提前自动使用应为 1～1440 分钟。');
+    result.resetCreditAutoRedeemLeadMinutes=data.resetCreditAutoRedeemLeadMinutes;
+  }
+  // 托管（手动立即）/ 夜间托管（到点自动）：总开关 + 子开关 + 时段 + 预留 / 空转阈值。
+  for(const key of ['caretakerEnabled','caretakerQuotaEnabled','caretakerNightPilotEnabled','caretakerAutoSchedule','caretakerWindowEnabled']) {
+    if(Object.hasOwn(data,key)) {
+      if(typeof data[key]!=='boolean') throw Error('托管开关格式不正确。');
+      result[key]=data[key];
+    }
+  }
+  // 时段起止：HH:MM，北京时间，支持跨午夜（22:00→08:00）。
+  for(const key of ['caretakerStart','caretakerEnd']) {
+    if(Object.hasOwn(data,key)) {
+      if(parseClockMinutes(data[key],null)===null) throw Error('托管时段格式不正确，应为 HH:MM（如 22:00）。');
+      result[key]=String(data[key]);
+    }
+  }
+  if(Object.hasOwn(data,'caretakerWeeklyReservePerWorkday')) {
+    if(!Number.isInteger(data.caretakerWeeklyReservePerWorkday)||data.caretakerWeeklyReservePerWorkday<0||data.caretakerWeeklyReservePerWorkday>100) throw Error('每工作日预留应为 0～100 之间的整数百分比。');
+    result.caretakerWeeklyReservePerWorkday=data.caretakerWeeklyReservePerWorkday;
+  }
+  if(Object.hasOwn(data,'caretakerPrimaryReserve')) {
+    if(!Number.isInteger(data.caretakerPrimaryReserve)||data.caretakerPrimaryReserve<0||data.caretakerPrimaryReserve>100) throw Error('切号保底 5 小时额度应为 0～100 之间的整数百分比。');
+    result.caretakerPrimaryReserve=data.caretakerPrimaryReserve;
+  }
+  if(Object.hasOwn(data,'caretakerMaxIdleRounds')) {
+    if(!Number.isInteger(data.caretakerMaxIdleRounds)||data.caretakerMaxIdleRounds<1||data.caretakerMaxIdleRounds>10) throw Error('空转停止轮数应为 1～10。');
+    result.caretakerMaxIdleRounds=data.caretakerMaxIdleRounds;
+  }
+  // 自动预热：默认关；间隔 5～240 分钟。只预热确实空闲的号，不让额度重置变快。
+  if(Object.hasOwn(data,'autoWarmupEnabled')) {
+    if(typeof data.autoWarmupEnabled!=='boolean') throw Error('自动预热开关格式不正确。');
+    result.autoWarmupEnabled=data.autoWarmupEnabled;
+  }
+  if(Object.hasOwn(data,'autoWarmupIntervalMinutes')) {
+    if(!Number.isInteger(data.autoWarmupIntervalMinutes)||data.autoWarmupIntervalMinutes<5||data.autoWarmupIntervalMinutes>240) throw Error('自动预热间隔应为 5～240 分钟。');
+    result.autoWarmupIntervalMinutes=data.autoWarmupIntervalMinutes;
+  }
   return result;
 }
 export function nextResetReminder(ledger,key,{resetAt,now,leads,windowMinutes}) {

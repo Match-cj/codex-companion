@@ -8,14 +8,17 @@
 #
 # Output protocol (one JSON object per line on stdout):
 #   {"type":"ready"}
-#   {"type":"hit","at":"...","window":"...","proc":"..."}
-#   {"type":"ignored","at":"...","window":"...","text":"..."}   (not a capacity error)
+#   {"type":"hit","at":"...","window":"...","windowId":"...","proc":"...","windowState":"...","buttonOffscreen":false,"foreground":true,"scrolled":2,"visibilityGuard":"caretaker-force","verified":"gone"}
+#   {"type":"session","at":"...","locked":true}   (locked workstation detected; cannot auto-unlock)
+#   {"type":"session","at":"...","keepAwake":true} (night mode keeping system awake, monitor may still sleep)
+#   {"type":"ignored","at":"...","window":"...","windowId":"...","text":"..."}   (not a capacity error)
 #   {"type":"error","message":"..."}
 param(
   [int]$ParentPid = 0,
   [int]$CooldownSeconds = 8,
   [string]$ProcessPattern = 'codex|chatgpt|openai',
-  [string]$ParentStartTime = ''
+  [string]$ParentStartTime = '',
+  [switch]$EnsureVisible
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -39,6 +42,102 @@ Add-Type -Namespace Companion -Name Mouse -MemberDefinition @'
 [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e);
 [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
 '@
+
+# Foreground / scroll support used only when -EnsureVisible is on (caretaker
+# night mode). Everything is char-code free so this file stays ASCII and PS5.1
+# reads it identically everywhere. Bringing a window forward from a background
+# process is blocked by Windows' foreground-lock, so we borrow the foreground
+# thread with AttachThreadInput first. If any step fails we degrade quietly to
+# the original behaviour (plain Invoke) - a missed scroll must never mean a
+# missed retry.
+Add-Type -Namespace Companion -Name Win -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+[DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+[DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+[DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+[DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool attach);
+[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);
+'@
+
+# Keep the machine awake during caretaker (night) runs: ES_SYSTEM_REQUIRED |
+# ES_CONTINUOUS stops sleep/hibernate so Codex keeps running, but deliberately
+# does NOT include ES_DISPLAY_REQUIRED - the monitor is still free to turn off
+# on its power timeout (the user wants a dark screen with a working session).
+# LogonUI.exe hosts the lock/consent secure desktop: if it is present, real
+# input and window raising cannot reach the client, so the night run is stuck.
+$ExecutionAwake = 0x80000001
+function Test-SessionLocked {
+  try {
+    if (Get-Process -Name LogonUI -ErrorAction SilentlyContinue) { return $true }
+  } catch { }
+  return $false
+}
+
+# ScrollPattern constants (UIA enum values) - NoScroll=-2, SetScrollPercent.
+$ScrollNoScroll = -2
+
+function Get-WindowHandle {
+  param($window)
+  try {
+    $value = [int64]$window.Current.NativeWindowHandle
+    if ($value -gt 0) { return [IntPtr]$value }
+  } catch { }
+  return [IntPtr]::Zero
+}
+
+# Bring the Codex window forward so the retry button is genuinely visible and
+# not hidden behind another app. We deliberately do NOT pin it topmost: that
+# would float it above everything forever. A one-shot foreground + restore is
+# enough and leaves the user's window stack intact afterwards.
+function Set-WindowForeground {
+  param($window)
+  $handle = Get-WindowHandle -window $window
+  if ($handle -eq [IntPtr]::Zero) { return $false }
+  try {
+    if ([Companion.Win]::IsIconic($handle)) { [Companion.Win]::ShowWindow($handle, 9) | Out-Null } # SW_RESTORE
+    $foreground = [Companion.Win]::GetForegroundWindow()
+    $targetThread = [uint32]0
+    [void][Companion.Win]::GetWindowThreadProcessId($handle, [ref]$targetThread)
+    $currentThread = [Companion.Win]::GetCurrentThreadId()
+    $attached = $false
+    if ($targetThread -and $targetThread -ne $currentThread) {
+      $attached = [Companion.Win]::AttachThreadInput($currentThread, $targetThread, $true)
+    }
+    [Companion.Win]::BringWindowToTop($handle) | Out-Null
+    [Companion.Win]::SetForegroundWindow($handle) | Out-Null
+    if ($attached) { [Companion.Win]::AttachThreadInput($currentThread, $targetThread, $false) | Out-Null }
+    $now = [Companion.Win]::GetForegroundWindow()
+    return ($now -eq $handle)
+  } catch { return $false }
+}
+
+# Scroll every scrollable descendant to the bottom so the newest message and
+# its retry button are inside the viewport. Electron exposes ScrollPattern on
+# the conversation pane; there can be several scrollers (sidebar + thread), so
+# we scan all and prefer the ones that actually moved.
+function Scroll-WindowToBottom {
+  param($window)
+  $moved = 0
+  try {
+    $condition = New-Object System.Windows.Automation.PropertyCondition(
+      [System.Windows.Automation.AutomationElement]::IsScrollPatternAvailableProperty, $true)
+    $scrollers = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
+    foreach ($scroller in $scrollers) {
+      try {
+        $pattern = $scroller.GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
+        if ($pattern -and $pattern.Current.VerticallyScrollable) {
+          $pattern.SetScrollPercent($ScrollNoScroll, 100)
+          $moved++
+        }
+      } catch { }
+    }
+  } catch { }
+  return $moved
+}
 
 function Get-CursorPos {
   $point = New-Object Companion.Mouse+POINT
@@ -76,6 +175,11 @@ try {
 } catch { }
 
 $skipStreak = 0
+
+# Several Codex conversations may now run in separate top-level windows. A
+# single global timestamp would let the first window swallow every click slot
+# and leave the others stuck all night, so each window keeps its own clock.
+$lastClickAt = @{}
 
 # The desktop contains windows owned by other sessions, elevated processes and
 # system services. UI Automation cannot open their process token, and one such
@@ -153,7 +257,15 @@ function ParentAlive {
     try {
       $expected = [datetime]::Parse($ParentStartTime).ToUniversalTime()
       $actual = $proc.StartTime.ToUniversalTime()
-      if ([Math]::Abs(($actual - $expected).TotalSeconds) -gt 5) { return $false }
+      # The parent derives this value with Date.now() - process.uptime(), which
+      # is the moment node's runtime became ready, NOT when the OS created the
+      # process. It is routinely several seconds later than StartTime (node
+      # bootstrap, script load), and a sleep/resume can widen it further. A
+      # 5-second tolerance made the watcher conclude the parent had died and
+      # exit in a restart loop, silently disabling retry. PID reuse cannot
+      # happen while the parent is alive, so 120s still blocks stale watchers
+      # from a genuinely recycled pid without this false negative.
+      if ([Math]::Abs(($actual - $expected).TotalSeconds) -gt 120) { return $false }
     } catch { return $false }
   }
   return $true
@@ -170,10 +282,33 @@ try {
   exit 1
 }
 
+$lastLockedReport = $null
+$lastAwakeReport = $false
+
 while (ParentAlive) {
   # A heartbeat on every poll lets the parent tell a hung UI Automation call
   # from a watcher that stopped working. The parent accounts for long cooldowns.
   Emit @{ type = 'heartbeat'; at = (Get-Date).ToUniversalTime().ToString('o') }
+
+  # Lock detection must run regardless of caretaker mode: the parent sends an
+  # instant Feishu notice the moment the workstation locks. Gating it behind
+  # -EnsureVisible meant locks after night mode auto-exited were never seen.
+  # A lock cannot be lifted automatically, so we only report it on change.
+  $lockedNow = Test-SessionLocked
+  if ($lockedNow -ne $lastLockedReport) {
+    $lastLockedReport = $lockedNow
+    Emit @{ type = 'session'; at = (Get-Date).ToUniversalTime().ToString('o'); locked = $lockedNow }
+  }
+  # Caretaker (night) mode only: keep the system awake so Codex is never suspended.
+  # Deliberately excludes ES_DISPLAY_REQUIRED - the monitor may still turn off.
+  if ($EnsureVisible) {
+    [void][Companion.Win]::SetThreadExecutionState($ExecutionAwake)
+    if (-not $lastAwakeReport) {
+      $lastAwakeReport = $true
+      Emit @{ type = 'session'; at = (Get-Date).ToUniversalTime().ToString('o'); keepAwake = $true }
+    }
+  }
+
   $windows = $null
   try {
     $windows = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
@@ -188,6 +323,13 @@ while (ParentAlive) {
       $procName = (Get-Process -Id $window.Current.ProcessId -ErrorAction SilentlyContinue).ProcessName
       if (-not $procName) { continue }
       if ($procName -notmatch $ProcessPattern) { continue }
+      # All conversations share one process, so the pid cannot tell them apart.
+      # The native window handle is the only stable per-window identity.
+      $windowKey = ''
+      try { $windowKey = [string]$window.Current.NativeWindowHandle } catch { }
+      if (-not $windowKey -or $windowKey -eq '0') {
+        try { $windowKey = ($window.GetRuntimeId() | ForEach-Object { [string]$_ }) -join '.' } catch { $windowKey = '' }
+      }
       $buttons = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $buttonCondition)
       foreach ($button in $buttons) {
         try { $name = $button.Current.Name } catch { continue }
@@ -213,19 +355,46 @@ while (ParentAlive) {
             $reportedIgnored[$buttonId] = $true
             $excerpt = ''
             if ($context) { $excerpt = $context.Substring(0, [Math]::Min(160, $context.Length)) }
-            Emit @{ type = 'ignored'; at = (Get-Date).ToUniversalTime().ToString('o'); window = $window.Current.Name; text = $excerpt }
+            Emit @{ type = 'ignored'; at = (Get-Date).ToUniversalTime().ToString('o'); window = $window.Current.Name; windowId = $windowKey; text = $excerpt }
           }
           continue
         }
-        # Even if two watchers ever end up running (an orphaned instance from a
-        # previous Companion process), only one click may happen per window.
-        $stamp = Join-Path $env:TEMP 'CodexCompanionDesktopRetry.json'
+        # Cooldown is per window: three independent conversations may all be
+        # waiting for capacity at once, and one click must not silence the
+        # other two. The in-memory map is enough - a named mutex above already
+        # guarantees only one watcher process is ever alive.
         $last = 0
-        if (Test-Path $stamp) {
-          try { $last = [int64](Get-Content $stamp -Raw -Encoding UTF8 | ConvertFrom-Json).at } catch { $last = 0 }
+        if ($lastClickAt.ContainsKey($windowKey)) { $last = [int64]$lastClickAt[$windowKey] }
+        $cooldownMs = [int]$CooldownSeconds * 1000
+        if ($last -and ($now - $last) -lt $cooldownMs) { continue }
+        $lastClickAt[$windowKey] = $now
+
+        # ---- caretaker "ensure visible" -----------------------------------
+        # Night托管 mode has top priority: always bring the client to front and
+        # scroll the thread to the bottom, no matter where the mouse is. The
+        # pointer is still saved and restored around any real click, so it never
+        # stays in the user's way. A UIA Invoke on an offscreen / covered button
+        # can report success yet do nothing - exactly the failure seen this
+        # morning. After scrolling the layout changes, so we re-find the live,
+        # on-screen button before pressing it.
+        $didForeground = $false
+        $scrollMoved = 0
+        $visibilityGuard = 'off'
+        if ($EnsureVisible) {
+          $visibilityGuard = 'caretaker-force'
+          $didForeground = Set-WindowForeground -window $window
+          $scrollMoved = Scroll-WindowToBottom -window $window
+          $liveButtons = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $buttonCondition)
+          foreach ($live in $liveButtons) {
+            try {
+              $liveName = [string]$live.Current.Name
+              if ($liveName -ne $retryName -and $liveName -ne 'Retry') { continue }
+              $off = $true
+              try { $off = [bool]$live.Current.IsOffscreen } catch { }
+              if (-not $off) { $button = $live; break }
+            } catch { }
+          }
         }
-        if ($last -and ($now - $last) -lt 5000) { continue }
-        '{ "at": ' + $now + ' }' | Set-Content -Path $stamp -Encoding ASCII
 
         $invoked = $false
         $method = ''
@@ -253,7 +422,7 @@ while (ParentAlive) {
           # always put the pointer back exactly where we found it.
           if (-not $parked -and $skipStreak -lt 10) {
             $skipStreak++
-            Emit @{ type = 'skipped'; at = (Get-Date).ToUniversalTime().ToString('o'); window = $window.Current.Name; reason = 'mouse-in-use' }
+            Emit @{ type = 'skipped'; at = (Get-Date).ToUniversalTime().ToString('o'); window = $window.Current.Name; windowId = $windowKey; reason = 'mouse-in-use' }
             continue
           }
           $skipStreak = 0
@@ -273,13 +442,54 @@ while (ParentAlive) {
           }
         }
         $skipStreak = 0
-        # Report whether the client was on screen at all. If hits keep arriving
-        # while it says Minimized, we know the click works without the user
-        # having to keep the window open.
+        # Verify the click actually landed: if the retry button is still present
+        # and on screen a moment later, Invoke likely did nothing (offscreen /
+        # covered). In托管 mode fall back to a real mouse click on the now-visible
+        # button so the night run genuinely moves forward instead of silently
+        # no-op-ing all night.
+        $verified = 'unknown'
+        if ($EnsureVisible) {
+          Start-Sleep -Milliseconds 900
+          $stillThere = $false
+          $recheck = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $buttonCondition)
+          foreach ($candidate in $recheck) {
+            try {
+              $candidateId = ($candidate.GetRuntimeId() | ForEach-Object { [string]$_ }) -join '.'
+              if ($candidateId -eq $buttonId) { $stillThere = $true; break }
+            } catch { }
+          }
+          if ($stillThere -and $method -ne 'mouse') {
+            # Strongest guarantee: the window is already front + scrolled, so a
+            # real click on the button's clickable point will hit it. In night
+            # mode we do not wait for a parked pointer - caretaker has top
+            # priority - but we still put the pointer back where it was.
+            try {
+              if ($EnsureVisible) { $parked2 = Get-CursorPos } else { $parked2 = Test-MouseParked }
+              if (-not $parked2) { $parked2 = Get-CursorPos }
+              $point = $button.GetClickablePoint()
+              [Companion.Mouse]::SetCursorPos([int]$point.X, [int]$point.Y) | Out-Null
+              Start-Sleep -Milliseconds 60
+              [Companion.Mouse]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+              [Companion.Mouse]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+              Start-Sleep -Milliseconds 60
+              [Companion.Mouse]::SetCursorPos($parked2.X, $parked2.Y) | Out-Null
+              $method = $method + '+mouse-fallback'
+              Start-Sleep -Milliseconds 900
+            } catch { }
+          }
+          $verified = if ($stillThere) { 'retried' } else { 'gone' }
+        }
+        # Report which window was clicked and whether it was visible. Hits with
+        # windowState=Minimized prove invoke works without keeping the window
+        # on top; windowId distinguishes conversations that share one process.
         $windowState = ''
         try { $windowState = [string]$window.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Current.WindowVisualState } catch { }
-        Emit @{ type = 'hit'; at = (Get-Date).ToUniversalTime().ToString('o'); window = $window.Current.Name; proc = $procName; method = $method; windowState = $windowState }
-        Start-Sleep -Seconds $CooldownSeconds
+        $buttonOffscreen = $false
+        try { $buttonOffscreen = [bool]$button.Current.IsOffscreen } catch { }
+        Emit @{ type = 'hit'; at = (Get-Date).ToUniversalTime().ToString('o'); window = $window.Current.Name; windowId = $windowKey; proc = $procName; method = $method; windowState = $windowState; buttonOffscreen = $buttonOffscreen; foreground = $didForeground; scrolled = $scrollMoved; visibilityGuard = $visibilityGuard; verified = $verified }
+        # Only a brief pause so the scan moves on to the next window quickly.
+        # Re-clicking the same window is governed by the per-window cooldown.
+        Start-Sleep -Milliseconds 800
       }
       } catch {
         $windowName = ''

@@ -31,7 +31,9 @@ test('catalog exists before any notification, defaults preserve quiet retries, v
   assert.deepEqual(validateNotificationSettings({resetReminderLeadMinutes:[]}).resetReminderLeadMinutes,[]);
   assert.equal(validateNotificationSettings({wasteReminderLeadMinutes:45}).wasteReminderLeadMinutes,45);
   assert.equal(validateNotificationSettings({wasteReminderMinPercent:50}).wasteReminderMinPercent,50);
-  for(const input of [{notificationTypes:{unknown:true}},{notificationTypes:{quota_early:'yes'}},{resetReminderLeadMinutes:[0]},{resetReminderLeadMinutes:[Infinity]},{stallMinutes:0},{wasteReminderLeadMinutes:0},{wasteReminderMinPercent:100}]) assert.throws(()=>validateNotificationSettings(input));
+  assert.equal(validateNotificationSettings({resetCreditAutoRedeem:false}).resetCreditAutoRedeem,false);
+  assert.equal(validateNotificationSettings({resetCreditAutoRedeemLeadMinutes:5}).resetCreditAutoRedeemLeadMinutes,5);
+  for(const input of [{notificationTypes:{unknown:true}},{notificationTypes:{quota_early:'yes'}},{resetReminderLeadMinutes:[0]},{resetReminderLeadMinutes:[Infinity]},{stallMinutes:0},{wasteReminderLeadMinutes:0},{wasteReminderMinPercent:100},{resetCreditAutoRedeem:'yes'},{resetCreditAutoRedeemLeadMinutes:0},{resetCreditAutoRedeemLeadMinutes:1441}]) assert.throws(()=>validateNotificationSettings(input));
 });
 test('multiple reset thresholds fire once each, survive restart, and rearm only next cycle', () => {
   const resetAt=2000000000,key='A:week',leads=[1440,360,60,15];let ledger={};
@@ -162,4 +164,32 @@ test('migrateQuietHours opens quiet hours for unmarked legacy configs but respec
   // 已打标记且开启 —— 不动。
   const optedIn = { quietHoursEnabled: true, quietHoursDefaultVersion: QUIET_HOURS_DEFAULT_VERSION };
   assert.deepEqual(migrateQuietHours(optedIn), {});
+});
+
+test('validateNotificationSettings accepts caretaker fields and rejects bad values', () => {
+  const ok = validateNotificationSettings({ caretakerEnabled: true, caretakerQuotaEnabled: false, caretakerNightPilotEnabled: true, caretakerWeeklyReservePerWorkday: 10, caretakerPrimaryReserve: 30, caretakerMaxIdleRounds: 2 });
+  assert.equal(ok.caretakerEnabled, true);
+  assert.equal(ok.caretakerQuotaEnabled, false);
+  assert.equal(ok.caretakerWeeklyReservePerWorkday, 10);
+  assert.throws(() => validateNotificationSettings({ caretakerEnabled: 'yes' }), /托管开关/);
+  assert.throws(() => validateNotificationSettings({ caretakerWeeklyReservePerWorkday: 150 }), /预留/);
+  assert.throws(() => validateNotificationSettings({ caretakerPrimaryReserve: -1 }), /保底/);
+  assert.throws(() => validateNotificationSettings({ caretakerMaxIdleRounds: 0 }), /空转/);
+});
+test('validateNotificationSettings accepts caretaker time-window fields and rejects bad times', () => {
+  const ok = validateNotificationSettings({ caretakerWindowEnabled: true, caretakerStart: '22:00', caretakerEnd: '08:00' });
+  assert.equal(ok.caretakerWindowEnabled, true);
+  assert.equal(ok.caretakerStart, '22:00');
+  assert.equal(ok.caretakerEnd, '08:00');
+  assert.throws(() => validateNotificationSettings({ caretakerStart: '25:00' }), /时段格式/);
+  assert.throws(() => validateNotificationSettings({ caretakerEnd: '8' }), /时段格式/);
+  assert.throws(() => validateNotificationSettings({ caretakerWindowEnabled: 'yes' }), /托管开关/);
+});
+test('validateNotificationSettings handles the opt-in auto warmup toggle', () => {
+  const ok = validateNotificationSettings({ autoWarmupEnabled: true, autoWarmupIntervalMinutes: 45 });
+  assert.equal(ok.autoWarmupEnabled, true);
+  assert.equal(ok.autoWarmupIntervalMinutes, 45);
+  assert.throws(() => validateNotificationSettings({ autoWarmupEnabled: 'yes' }), /自动预热开关/);
+  assert.throws(() => validateNotificationSettings({ autoWarmupIntervalMinutes: 2 }), /自动预热间隔/);
+  assert.throws(() => validateNotificationSettings({ autoWarmupIntervalMinutes: 500 }), /自动预热间隔/);
 });

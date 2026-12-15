@@ -54,5 +54,22 @@ export function verifyWarmupWindow(before, after, { now = Date.now(), name = '' 
 
 export function isTransientWarmupError(error) {
   const text = String(error?.message || error || '').toLowerCase();
-  return /timeout|timed out|超时|etimedout|econn|enotfound|eai_again|fetch failed|network|网络|socket hang up|502|503|504/i.test(text);
+  // "Selected model is at capacity" is a temporary server-side overload,
+  // not a bad account. It is safe to retry a throwaway warm-up request.
+  return /timeout|timed out|超时|etimedout|econn|enotfound|eai_again|fetch failed|network|网络|socket hang up|502|503|504|at capacity|model.*capacity|模型繁忙|繁忙|too many requests|rate.?limit/i.test(text);
+}
+
+/**
+ * 预热失败后的重试决策（纯函数，方便测试）。
+ * 只对明确的临时失败重试（网络/超时/模型繁忙）；凭据不全、周额度耗尽等
+ * 永久性错误不重试，免得白等。
+ * 返回 { retry, delayMs, attempt }，attempt 从 1 起算（表示将进行第几次尝试）。
+ * 每次尝试都在一次性隔离进程里跑，绝不碰用户桌面的 Codex 窗口。
+ */
+export function warmupRetryDecision(error, { attempt = 1, maxAttempts = 3, baseDelayMs = 2500 } = {}) {
+  const n = Number.isFinite(attempt) ? Math.max(1, Math.round(attempt)) : 1;
+  const cap = Number.isFinite(maxAttempts) ? Math.max(1, Math.round(maxAttempts)) : 3;
+  if (!isTransientWarmupError(error) || n >= cap) return { retry: false, delayMs: 0, attempt: n };
+  const delay = Math.min(15000, Number.isFinite(baseDelayMs) ? baseDelayMs : 2500) * n;
+  return { retry: true, delayMs: delay, attempt: n + 1 };
 }

@@ -17,6 +17,7 @@ import { wipeAndRemoveHome } from './temp-homes.mjs';
 import { codexLaunch } from './desktop-client.mjs';
 import { decodeJwtPayload } from './auth-utils.mjs';
 import { selectResetCredit, summarizeResetState, verifyResetRedemption } from './reset-credit.mjs';
+import { warmupRetryDecision } from './warmup-verify.mjs';
 
 export class IsolatedUsageSession {
   constructor(home, { version = '', launch = codexLaunch } = {}) {
@@ -309,12 +310,26 @@ export function createNativeUsage({
       const entry = await nativeAccountEntry(key);
       const publicAccount = getAccounts().find(item => String(item.id) === key);
       if (Number(publicAccount?.usage?.secondary_used_percent) >= 100) throw Error('这个账号的周额度已经耗尽，不能预热。');
-      await runIsolatedNativeWarmup(entry);
+      // 临时失败（网络/超时/模型繁忙）自动重试：每次都在一次性隔离进程里
+      // 重跑，绝不碰用户桌面的 Codex 窗口。永久错误立刻抛出不做无谓等待。
+      let attempts = 0;
+      for (let attempt = 1; ; attempt++) {
+        attempts = attempt;
+        try {
+          await runIsolatedNativeWarmup(entry);
+          break;
+        } catch (error) {
+          const decision = warmupRetryDecision(error, { attempt, maxAttempts: 3 });
+          if (!decision.retry) throw error;
+          console.warn(`[warmup retry] ${key} 第 ${attempt} 次没成功（${humanError(error)}），${decision.delayMs}ms 后再试。`);
+          await new Promise(resolve => setTimeout(resolve, decision.delayMs));
+        }
+      }
       await updateNativeAccountMetadata(key, { last_warmup_at: new Date().toISOString() });
       nativeUsageCache.delete(key);
       await readNativeUsage(await nativeAccountEntry(key), true).catch(error => console.warn('[warmup refresh]', humanError(error)));
       await refreshAccounts({ awaitNative: true }).catch(() => {});
-      return { id: key, name: entry.email || entry.name || key };
+      return { id: key, name: entry.email || entry.name || key, attempts };
     } finally { nativeWarmupsInProgress.delete(key); }
   }
   // Redeeming a banked reset is irreversible: run it in the same throwaway

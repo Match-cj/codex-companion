@@ -22,8 +22,28 @@ const state = {
   hits: 0,
   lastHitAt: 0,
   lastWindow: '',
+  lastWindowId: '',
   lastMethod: '',
   lastWindowState: '',
+  lastButtonOffscreen: false,
+  // caretaker "ensure visible": did we raise + scroll the client before the
+  // click, and did the button actually go away afterwards. Lets the morning
+  // report prove the night run really pressed retry instead of silently no-op.
+  lastForeground: false,
+  lastScrolled: 0,
+  lastVisibilityGuard: '',
+  lastVerified: '',
+  foregroundedHits: 0,
+  verifiedGone: 0,
+  verifiedRetried: 0,
+  // caretaker session health: night mode keeps the system awake (monitor may
+  // still turn off) and watches for a locked workstation, which would stall
+  // the run because no software can lift the lock without the user's password.
+  keepAwake: false,
+  sessionLocked: false,
+  lastSessionEventAt: 0,
+  lockShownAt: 0,
+  lockEvents: 0,
   skipped: 0,
   ignored: 0,
   lastIgnoredAt: 0,
@@ -42,6 +62,10 @@ const state = {
 // ("how many retries happened in the last 10 minutes") instead of only a
 // cumulative number since process start.
 const hitTimes = [];
+// Which distinct windows were clicked recently. Three conversations can share
+// one process name, so only the native window handle proves that more than one
+// window actually got a click - the whole point of the multi-window fix.
+const hitWindows = new Map();
 let stallNotifier = null;
 let lastIgnoredNotifiedAt = 0;
 
@@ -49,10 +73,17 @@ export function setDesktopRetryNotifier(fn) {
   stallNotifier = typeof fn === 'function' ? fn : null;
 }
 
-function recordHit() {
+function recordHit(windowId) {
   const now = Date.now();
   hitTimes.push(now);
   if (hitTimes.length > 1000) hitTimes.splice(0, hitTimes.length - 1000);
+  if (windowId) {
+    hitWindows.set(String(windowId), now);
+    if (hitWindows.size > 200) {
+      const cutoff = now - 3600000;
+      for (const [id, at] of hitWindows) if (at < cutoff) hitWindows.delete(id);
+    }
+  }
 }
 
 function recentHits(withinMs) {
@@ -75,7 +106,12 @@ export function desktopRetrySupported() {
 }
 
 export function desktopRetryEnabled(config = {}) {
-  return desktopRetrySupported() && config.desktopRetryAutoClick === true;
+  if (!desktopRetrySupported()) return false;
+  // 夜间托管权限最大：自动重试是「点掉重试、让任务继续」的唯一执行者。
+  // 托管开着却让重试器停着，整晚就会卡在重试界面——和「保证推进」矛盾。
+  // 所以托管开启时隐含启用重试器，即使单独的自动重试开关是关的。
+  if (config.caretakerEnabled === true) return true;
+  return config.desktopRetryAutoClick === true;
 }
 
 // Auto takeover closes the desktop client and resumes the thread in the
@@ -118,10 +154,19 @@ export function parseDesktopRetryLine(line) {
 }
 
 export function desktopRetryState() {
+  const now = Date.now();
+  let distinctWindows = 0;
+  for (const at of hitWindows.values()) if (now - at <= 3600000) distinctWindows++;
   return {
     ...state,
     hitsLast10Minutes: recentHits(600000),
     hitsLast60Minutes: recentHits(3600000),
+    distinctWindowsLast60Minutes: distinctWindows,
+    recentWindowIds: [...hitWindows.entries()]
+      .filter(([, at]) => now - at <= 3600000)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 12)
+      .map(([id]) => id),
   };
 }
 
@@ -129,6 +174,22 @@ export function applyDesktopRetryEvent(payload) {
   if (!payload) return desktopRetryState();
   if (payload.type === 'heartbeat') {
     state.lastHeartbeatAt = Date.now();
+    return desktopRetryState();
+  }
+  // Night-mode session health. Lock transitions are counted so the morning
+  // report can warn "the workstation was locked for N minutes, the run may
+  // have stalled" - the one thing caretaker cannot fix by itself.
+  if (payload.type === 'session') {
+    state.lastSessionEventAt = Date.now();
+    if (payload.keepAwake === true) state.keepAwake = true;
+    if (typeof payload.locked === 'boolean') {
+      const wasLocked = state.sessionLocked;
+      state.sessionLocked = payload.locked;
+      if (payload.locked && !wasLocked) {
+        state.lockEvents += 1;
+        state.lockShownAt = Date.now();
+      }
+    }
     return desktopRetryState();
   }
   // An unreadable foreign/elevated window is expected on Windows. It is a
@@ -145,9 +206,18 @@ export function applyDesktopRetryEvent(payload) {
     state.hits += 1;
     state.lastHitAt = Date.now();
     state.lastWindow = String(payload.window || '').slice(0, 80);
-    state.lastMethod = String(payload.method || '').slice(0, 20);
+    state.lastWindowId = String(payload.windowId || '').slice(0, 40);
+    state.lastMethod = String(payload.method || '').slice(0, 40);
     state.lastWindowState = String(payload.windowState || '').slice(0, 20);
-    recordHit();
+    state.lastButtonOffscreen = payload.buttonOffscreen === true;
+    state.lastForeground = payload.foreground === true;
+    state.lastScrolled = Number(payload.scrolled) || 0;
+    state.lastVisibilityGuard = String(payload.visibilityGuard || '').slice(0, 24);
+    state.lastVerified = String(payload.verified || '').slice(0, 24);
+    if (state.lastForeground) state.foregroundedHits += 1;
+    if (state.lastVerified === 'gone') state.verifiedGone += 1;
+    if (state.lastVerified === 'retried') state.verifiedRetried += 1;
+    recordHit(state.lastWindowId);
     return;
   }
   // "ignored" means a retry button was found but its error is not a capacity
@@ -198,13 +268,17 @@ export function startDesktopRetryWatcher(config = {}) {
   currentConfig = config;
   try {
     const parentStartTime = new Date(Date.now() - Math.round(process.uptime() * 1000)).toISOString();
-    child = spawn('powershell.exe', [
+    const args = [
       '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', watcherScriptPath,
       '-ParentPid', String(process.pid),
       '-ParentStartTime', parentStartTime,
       '-CooldownSeconds', String(desktopRetryCooldownSeconds(config)),
       '-ProcessPattern', WATCHED_PROCESS_PATTERN,
-    ], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    ];
+    // 夜间托管开启时，让重试器无条件置顶 + 滚到底 + 验证是否真点上，并阻止系统睡眠。
+    // 托管期间权限最大：不等鼠标停放，直接抢焦点保证重试真的被点上。
+    if (config.caretakerEnabled === true) args.push('-EnsureVisible');
+    child = spawn('powershell.exe', args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
   } catch (error) {
     state.lastError = String(error?.message || error).slice(0, 200);
     child = null;
@@ -260,8 +334,10 @@ export function syncDesktopRetryWatcher(config = {}) {
   state.enabled = wanted;
   if (!wanted) { stopDesktopRetryWatcher(); return desktopRetryState(); }
   const cooldown = desktopRetryCooldownSeconds(config);
-  // The cooldown is passed on start, so a change needs a fresh watcher.
-  if (child && state.lastCooldown !== cooldown) stopDesktopRetryWatcher();
+  // These are passed on start, so a change needs a fresh watcher.
+  const ensureVisible = config.caretakerEnabled === true;
+  if (child && (state.lastCooldown !== cooldown || state.lastEnsureVisible !== ensureVisible)) stopDesktopRetryWatcher();
   state.lastCooldown = cooldown;
+  state.lastEnsureVisible = ensureVisible;
   return startDesktopRetryWatcher(config);
 }

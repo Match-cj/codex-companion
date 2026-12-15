@@ -14,8 +14,10 @@ import { observeEarlyQuotaReset } from './quota-reset.mjs';
 import { isQuotaExhaustedText, quotaLeft, quotaLeftText, pickQuotaSwitchTarget, findAccountByName, parseSwitchCommand } from './quota-switch.mjs';
 import { buildQuotaFacts } from './quota-facts.mjs';
 import { notificationRules, notificationEnabled, notificationType, resetReminderLeads, validateNotificationSettings, nextResetReminder, nextWasteReminder, parseExpirySeconds, planExpirySuffix, planExpiryStale, quietHoursMutes, inQuietHours, migrateQuietHours, QUIET_HOURS_DEFAULT_VERSION } from './notification-settings.mjs';
+import { migrateAutoRedeem, autoRedeemDecision } from './autoredeem.mjs';
+import { ADVANCE_PROMPT, migrateCaretaker, reservedWeeklyPercent, quotaCaretakerDecision, advanceDecision, parseDecisionNotes, decisionRecord, ensureCaretakerStats, accumulateQuotaUsage, bumpCaretakerStat, formatCaretakerSummary, syncRetryCount, inCaretakerWindow, caretakerActive, caretakerAutoScheduleShouldEnable, caretakerAutoScheduleShouldDisable, caretakerDayKey } from './caretaker.mjs';
 import { recoverReplyTarget } from './feishu-reply-recovery.mjs';
-import { desktopRetryState, desktopTakeoverAllowed, syncDesktopRetryWatcher, startDesktopRetryWatcher, stopDesktopRetryWatcher, setDesktopRetryNotifier } from './desktop-retry.mjs';
+import { desktopRetryState, desktopRetryEnabled, desktopTakeoverAllowed, syncDesktopRetryWatcher, startDesktopRetryWatcher, stopDesktopRetryWatcher, setDesktopRetryNotifier } from './desktop-retry.mjs';
 import { validateWebhooks, activeWebhookTargets, sendWebhooks, kindLabel as webhookKindLabel, friendlyWebhookReason } from './webhook-notify.mjs';
 import { contextWarning, contextRatio, contextStatsFromTokenInfo, formatTokenCount, trimContextLedger } from './context-budget.mjs';
 import { humanError } from './human-error.mjs';
@@ -26,8 +28,9 @@ import { saveFeishuImage } from './feishu-image-cache.mjs';
 import { stallNoticeDecision } from './stall-notice.mjs';
 import { createNativeUsage } from './native-usage.mjs';
 import { parseResetCommand, selectResetCredit, isPendingResetValid, buildResetConfirmText, buildResetQueryText, buildResetResultText } from './reset-credit.mjs';
-import { warmupDecision } from './warmup-policy.mjs';
+import { warmupDecision, autoWarmupDecision, describeWarmupWindow } from './warmup-policy.mjs';
 import { verifyWarmupWindow, isTransientWarmupError } from './warmup-verify.mjs';
+import { readDeepSeekKey, buildIntentPrompt, buildReviewPrompt, collectEvidence, collectNewFiles, readProjectBrief, extractBriefFact, appendBriefFact, callDeepSeek, formatReport, reviewVerdict, humanSummary, unverifiableCount } from './cross-review.mjs';
 import { updateFailureRecord, updateRetryDecision, updateLogLine, trimUpdateLog, UPDATE_LOG_MAX_BYTES } from './update-diagnostics.mjs';
 import { sweepStaleHomes } from './temp-homes.mjs';
 import { healStartupChain } from './startup-chain.mjs';
@@ -35,13 +38,14 @@ import { classifyQuotaFailure, probeNetwork, networkNoticeDecision, readSystemPr
 import { validNativeVault, createNativeVaultStore } from './native-vault.mjs';
 import { DeviceLoginSession } from './device-login.mjs';
 import { codexLaunch, closeCodexDesktop, codexDesktopPids, isCodexDesktopRunning, launchCodexDesktop, execPowershellShort, isQuotaWidgetRunning, findQuotaWidgetWindow, focusQuotaWidgetWindow, killQuotaWidgetProcesses, openQuotaWidget } from './desktop-client.mjs';
-import { appDir, configPath, widgetSwitchTracePath, nativeAccountsPath, nativeAccountsBackupPath, switcherAccountsPath, liveAuthPath, widgetScriptPath, widgetLauncherPath, sourceDir } from './app-paths.mjs';
+import { appDir, configPath, configBackupPath, widgetSwitchTracePath, nativeAccountsPath, nativeAccountsBackupPath, switcherAccountsPath, liveAuthPath, widgetScriptPath, widgetLauncherPath, sourceDir } from './app-paths.mjs';
+import { decideConfigRecovery } from './config-recovery.mjs';
 import { DEFAULT_FEED as DEFAULT_UPDATE_FEED, MANIFEST_NAME as UPDATE_MANIFEST_NAME, normalizeVersion, summarizeRelease, depsFingerprint, isSafeRelativePath, normalizeUpdateMode, idleUpdateDecision, DEFAULT_IDLE_SECONDS, DEFAULT_UPDATE_MODE } from './update.mjs';
 import { protectCredential, unprotectCredential } from './credential-crypto.mjs';
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.72';
+const APP_VERSION = '1.0.95';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -79,6 +83,10 @@ const defaultConfig = {
   quietHoursDefaultVersion: QUIET_HOURS_DEFAULT_VERSION,
   quotaRefreshMinutes: 5,
   resetReminderMinutes: 15,
+  // 重置卡到期前自动用掉：默认开启（老配置靠 migrateAutoRedeem 迁移生效）。
+  resetCreditAutoRedeem: true,
+  resetCreditAutoRedeemLeadMinutes: 10,
+  autoRedeemDefaultVersion: 0,
   // 防浪费提醒：5 小时额度重置前还剩很多时提醒一次，别让会员费白花。
   wasteReminderLeadMinutes: 30,
   wasteReminderMinPercent: 30,
@@ -107,6 +115,33 @@ const defaultConfig = {
   accountBackend: 'native',
   codexDesktopTakeoverThreadIds: [],
   updateMode: DEFAULT_UPDATE_MODE,
+  // 交叉验收：第二个独立模型在开工前写理解、完工后按证据验收。
+  // 只有检测到 DEEPSEEK_API_KEY 才会真正运行，同事没 key 时零影响。
+  crossReviewEnabled: true,
+  crossReviewAutoRework: false, // 已停用：核对只做客观记录，不把结论发回执行的人照做
+  crossReviewModel: 'deepseek-chat',
+  // 托管（手动立即）/ 夜间托管（到点自动）：任务真正完成后自动发推进话术 + 额度用尽自动接力切号。
+  // 用户拍板：手动开 = 立即全天生效；只有勾选「到点自动开启」的夜间托管才按时段自动开关。
+  caretakerEnabled: false,           // 手动总开关：默认关，用户手动开立即生效
+  caretakerQuotaEnabled: true,       // 5h 见底自动切到还有额度的号（有别的窗口在跑时不切）
+  caretakerNightPilotEnabled: true,  // 任务完成后自动发下一句推进话术
+  caretakerAutoSchedule: false,      // 到点自动开：勾选后在时段内自动进入托管、出时段自动退出；不勾=完全手动
+  caretakerWindowEnabled: true,      // 兼容旧字段：inCaretakerWindow 判断时段仍用它（false=全天）
+  caretakerStart: '22:00',           // 北京时间，支持跨午夜
+  caretakerEnd: '08:00',
+  caretakerWeeklyReservePerWorkday: 10, // 共享号：每个工作日给同事留的周额度%
+  caretakerPrimaryReserve: 30,       // 切号目标号至少要留的 5h 额度%
+  caretakerMaxIdleRounds: 2,         // 连续几轮没有实质产出就停，防对着重连空烧
+  caretakerDefaultVersion: 0,
+  caretakerIdleRounds: {},           // threadId -> 连续空转轮数（落盘，重启不丢）
+  caretakerDecisions: [],            // 晨间报告：需拍板 / 需人工的决策记录
+  caretakerStats: null,              // 本次托管统计：完成数/切号/额度消耗（按托管日重置）
+  caretakerMorningReportDay: '',     // 晨间报告去重：已发过报告的托管日 key
+  // 自动预热（2026-12-15）：默认关。只对「窗口确实空闲」的号发一次最小请求，
+  // 让多号用户提前把窗口开起来，不用等到用的时候再切号等 5 小时。不会让重置变快。
+  autoWarmupEnabled: false,
+  autoWarmupIntervalMinutes: 30,     // 两次自动预热之间至少隔多久（同一账号）
+  autoWarmupLastAt: {},              // accountId -> 上次成功发出预热的时间戳
 };
 let config = { ...defaultConfig };
 let feishuPairingCode = randomBytes(12).toString('hex');
@@ -157,7 +192,25 @@ function publicConfig() {
     desktopRetryQuietMinutes: Number(config.desktopRetryQuietMinutes || 10),
     feishuImageRelayEnabled: !!config.feishuImageRelayEnabled, feishuImageRelayRoot: config.feishuImageRelayRoot || '',
     autoSwitchAccountOnQuotaExhausted: config.autoSwitchAccountOnQuotaExhausted === true,
+    resetCreditAutoRedeem: config.resetCreditAutoRedeem === true,
+    resetCreditAutoRedeemLeadMinutes: Number(config.resetCreditAutoRedeemLeadMinutes) || 10,
+    caretakerEnabled: config.caretakerEnabled === true,
+    caretakerActive: caretakerActive(config),
+    caretakerInWindow: inCaretakerWindow(config),
+    caretakerQuotaEnabled: config.caretakerQuotaEnabled !== false,
+    caretakerNightPilotEnabled: config.caretakerNightPilotEnabled !== false,
+    caretakerAutoSchedule: config.caretakerAutoSchedule === true,
+    caretakerWindowEnabled: config.caretakerWindowEnabled !== false,
+    caretakerStart: config.caretakerStart || '22:00',
+    caretakerEnd: config.caretakerEnd || '08:00',
+    caretakerWeeklyReservePerWorkday: Number(config.caretakerWeeklyReservePerWorkday ?? 10),
+    caretakerPrimaryReserve: Number(config.caretakerPrimaryReserve ?? 30),
+    caretakerMaxIdleRounds: Number(config.caretakerMaxIdleRounds ?? 2),
+    autoWarmupEnabled: config.autoWarmupEnabled === true,
+    autoWarmupIntervalMinutes: Number(config.autoWarmupIntervalMinutes) || 30,
+    caretakerDecisions: Array.isArray(config.caretakerDecisions) ? config.caretakerDecisions.slice(0, 50) : [],
     updateMode: normalizeUpdateMode(config.updateMode), updateIdleMinutes: Math.round(DEFAULT_IDLE_SECONDS / 60),
+    crossReviewEnabled: config.crossReviewEnabled !== false, crossReviewAutoRework: false, crossReviewKeyReady: !!readDeepSeekKey(),
     webhooks: publicWebhooks() };
 }
 function publicDiagnostics() {
@@ -168,7 +221,8 @@ function publicDiagnostics() {
     runtime: { node: process.version, platform: process.platform, arch: process.arch },
     health: { taskEngineReady: !!codex?.proc, sessionMonitorReady: codexSessionWatcherReady,
       feishuState: publicFeishuState().state, webhookConfigured: !!config.feishuWebhookUrl,
-      operatorVerified: !!config.feishuAllowedUserIds?.length, remoteEnabled: !!config.remoteAccessEnabled },
+      operatorVerified: !!config.feishuAllowedUserIds?.length, remoteEnabled: !!config.remoteAccessEnabled,
+      configEmergency: typeof configEmergency === 'boolean' ? configEmergency : false },
     counts: { accounts: accounts.length, activeBackendTasks: [...tasks.values()].filter(t => ['starting','running','waiting_confirmation'].includes(t.status)).length,
       feishuTopicRoots: Object.keys(topicRoots).length, feishuTopicRootsForBoundChat: Object.keys(topicRoots).filter(id => topicChats[id] === config.feishuBoundChatId).length,
       recentNotificationFailures: recentNotifications.filter(item => !item.sent).length },
@@ -203,6 +257,7 @@ function publicDiagnosticBundle() {
 }
 function diagnosticIssues(report) {
   const issues = [], add = (code, severity, message) => issues.push({ code, severity, message });
+  if (report.health.configEmergency) add('CONFIG_EMERGENCY','critical','配置文件和备份都读不出来，软件正以默认设置运行且不写盘，避免冲掉原文件。请检查 %APPDATA%\\CodexCompanion\\config.json 与 config.backup.json，恢复后重启。');
   if (!report.counts.accounts) add('ACCOUNT_MISSING','warning','还没有添加账号：导入本机文件凭据或使用通用网页登录。');
   if (!report.health.taskEngineReady) add('ENGINE_NOT_READY','warning','后台任务引擎尚未就绪。请稍后刷新；持续失败时导出诊断。');
   if (!report.health.sessionMonitorReady) add('MONITOR_NOT_READY','warning','主对话记录监听尚未就绪，桌面任务完成通知可能不可用。');
@@ -305,6 +360,21 @@ const codexSessionHtmlPaths = new Map();
 const codexSessionTopicsAnnounced = new Set();
 const codexSessionContextStats = new Map();
 const codexSessionAutoTakeovers = new Set();
+// Desktop tasks never enter `tasks`, so cross-review needs its own prompt store.
+const desktopReviewPrompts = new Map(); // threadId -> recent real instructions (oldest first)
+const desktopReviewedTurns = new Set(); // turnId, bounded below
+const desktopReviewTimers = new Map(); // threadId -> pending debounce timer
+const DESKTOP_REVIEW_QUIET_MS = 3 * 60 * 1000; // only review once a session goes quiet
+function desktopReviewText(threadId, fallback = '') {
+  const value = desktopReviewPrompts.get(threadId);
+  if (Array.isArray(value) && value.length) return value.join('\n---\n').slice(0, 4000);
+  return String(value || fallback || '');
+}
+function cancelPendingDesktopReview(threadId) {
+  const timer = desktopReviewTimers.get(threadId);
+  if (timer) { clearTimeout(timer); desktopReviewTimers.delete(threadId); }
+}
+// 交叉验收只做客观记录，不把结论发回给执行的人照做。
 // A desktop session can append the same failed completion repeatedly while the
 // UI is still open. Keep a per-thread guard as well as the per-turn key so one
 // capacity failure cannot create an endless Feishu notification loop.
@@ -324,6 +394,8 @@ const feishuBotReactions = new Map();
 // 「用重置」是不可逆动作：先记下待确认的请求，只有本人再回「确认」才执行。
 // 放在内存里即可——重启后自动作废，比留一个可能被重放的持久化令牌安全。
 const pendingResetRedemptions = new Map();
+// 自动用重置卡：内存级防并发（native 侧也有自己的 in-progress 锁）。
+const autoRedeemInProgress = new Set();
 async function appendResetCreditLog(line) {
   try {
     const logPath = path.join(appDir, 'reset-credit.log');
@@ -339,7 +411,7 @@ function alreadySeenReaction(map, key, now, ttlMs = REACTION_DEDUPE_MS) {
   if (map.size > 500) map.delete(map.keys().next().value);
   return false;
 }
-function observeSessionActivity(event, kind, threadId, cwd = '') {
+function observeSessionActivity(event, kind, threadId, cwd = '', allowReview = true) {
   if (kind !== 'user' || !threadId || event?.type !== 'event_msg') return;
   const payload = event.payload || {};
   const previous = sessionActivities.get(threadId) || { id: threadId, source: 'desktop', status: 'unknown', title: '', cwd };
@@ -349,10 +421,51 @@ function observeSessionActivity(event, kind, threadId, cwd = '') {
     const title = conversationTitle(payload.message);
     if (title) previous.title = title;
   }
-  if (payload.type === 'task_started') { previous.status = 'recorded_running'; previous.turnId = String(payload.turn_id || ''); }
+  if (payload.type === 'task_started') {
+    previous.status = 'recorded_running';
+    previous.turnId = String(payload.turn_id || payload.turn_attribution?.turn_id || '');
+    // A new turn means the user is still driving this session. Cancel any
+    // queued review: only review after the conversation actually goes quiet.
+    cancelPendingDesktopReview(threadId);
+    crossReviewIntents.delete(`desktop:${threadId}`);
+    // Desktop tasks bypass Companion's task table; review them from the JSONL.
+    if (allowReview && crossReviewReady() && previous.turnId) {
+      const prompt = desktopReviewText(threadId, previous.title || '');
+      if (prompt) startCrossReviewIntent(`desktop:${threadId}`, prompt, previous.cwd || '');
+    }
+  }
   if (['task_complete', 'turn_aborted'].includes(payload.type)) {
     // A delayed completion for an older turn must not hide a newer active turn.
     if (!previous.turnId || !payload.turn_id || previous.turnId === String(payload.turn_id)) previous.status = payload.type === 'task_complete' ? 'completed' : 'interrupted';
+    const turnId = String(payload.turn_id || '');
+    if (allowReview && payload.type === 'task_complete' && crossReviewReady() && turnId && !desktopReviewedTurns.has(turnId)) {
+      desktopReviewedTurns.add(turnId);
+      if (desktopReviewedTurns.size > 500) desktopReviewedTurns.delete(desktopReviewedTurns.keys().next().value);
+      const prompt = desktopReviewText(threadId, previous.title || '');
+      const finalText = String(payload.last_agent_message || '');
+      if (prompt && finalText) {
+        // Debounce per thread: successive turns collapse into one review, and a
+        // new turn_started cancels it. This avoids the "reviewing mid-task"
+        // and repeated-notification problem.
+        const pending = desktopReviewTimers.get(threadId) || {};
+        pending.finalText = finalText;
+        pending.cwd = previous.cwd || pending.cwd || '';
+        if (!pending.timer) {
+          pending.timer = setTimeout(() => {
+            desktopReviewTimers.delete(threadId);
+            const latest = sessionActivities.get(threadId) || {};
+            const latestPrompt = desktopReviewText(threadId, latest.title || '');
+            const cwd = latest.cwd || pending.cwd || '';
+            if (latestPrompt && pending.finalText) finishCrossReview({
+              taskId: `desktop:${threadId}`, promptOverride: latestPrompt,
+              finalText: pending.finalText, cwd, status: 'completed',
+            });
+          }, DESKTOP_REVIEW_QUIET_MS);
+          if (typeof pending.timer.unref === 'function') pending.timer.unref();
+        }
+        desktopReviewTimers.set(threadId, pending);
+      }
+    }
   }
   sessionActivities.set(threadId, previous);
   if (sessionActivities.size > 300) sessionActivities.delete(sessionActivities.keys().next().value);
@@ -372,6 +485,18 @@ async function seedSessionActivity(file, kind, stat) {
   if (kind !== 'user' || Date.now() - stat.mtimeMs > 48 * 3600000) return;
   const handle = await fs.open(file, 'r');
   try {
+    // session_meta sits at the very beginning of a rollout file. Long-running
+    // sessions exceed the 1MB tail window, so reading only the tail left cwd
+    // empty and cross-review silently reviewed the wrong/no project.
+    const headSize = Math.min(stat.size, 64 * 1024);
+    const head = Buffer.alloc(headSize);
+    const headRead = await handle.read(head, 0, headSize, 0);
+    for (const line of head.subarray(0, headRead.bytesRead).toString('utf8').split(/\r?\n/)) {
+      try {
+        const event = JSON.parse(line);
+        if (event?.type === 'session_meta') observeSessionMeta(event.payload, sessionThreadId(file));
+      } catch {}
+    }
     const size = Math.min(stat.size, 1024 * 1024), start = stat.size - size;
     const buffer = Buffer.alloc(size);
     const { bytesRead } = await handle.read(buffer, 0, size, start);
@@ -381,8 +506,11 @@ async function seedSessionActivity(file, kind, stat) {
       try {
         const event = JSON.parse(line);
         if (event?.type === 'session_meta') observeSessionMeta(event.payload, sessionThreadId(file));
+        // Historical events rebuild status/context only. Replaying them as
+        // fresh completions used to fire a burst of "backfilled" reviews on
+        // every service restart.
         observeSessionPrompt(event, sessionThreadId(file));
-        observeSessionActivity(event, kind, sessionThreadId(file));
+        observeSessionActivity(event, kind, sessionThreadId(file), '', false);
       } catch {}
     }
   } finally { await handle.close(); }
@@ -421,7 +549,18 @@ const readJson = async file => {
   jsonReadErrors.set(file, String(lastError?.message || lastError || '未知读取错误'));
   return {};
 };
-const saveConfig = () => fs.mkdir(appDir, { recursive: true }).then(() => fs.writeFile(configPath, JSON.stringify(config, null, 2), 'utf8'));
+// 原子写：先写临时文件再整体替换，断电时不会把 config.json 写坏成半个 JSON。
+// 写完主文件后再同步一份备份，供主文件损坏时恢复。
+let configSaveChain = Promise.resolve();
+let configEmergency = false; // 主配置与备份都读不出来时置真：绝不写盘，避免用空模板冲掉可人工修复的现场
+const saveConfig = () => {
+  if (configEmergency) return configSaveChain;
+  configSaveChain = configSaveChain.then(async () => {
+    await atomicJsonWrite(configPath, config);
+    await atomicJsonWrite(configBackupPath, config).catch(error => console.error('[config backup]', error.message));
+  }).catch(error => console.error('[config save]', error.message));
+  return configSaveChain;
+};
 async function appendWidgetSwitchTrace(entry = {}) {
   const row = { at: new Date().toISOString(), stage: String(entry.stage || 'unknown'), account: String(entry.account || '').slice(0, 12), detail: String(entry.detail || '').slice(0, 240) };
   await fs.mkdir(appDir, { recursive: true });
@@ -481,6 +620,28 @@ async function atomicJsonWrite(file, value) {
     await fs.rm(replacementBackup, { force: true }).catch(() => {});
   }
 }
+// 启动时加载配置：主文件损坏就从备份恢复；两边都读不出来就进紧急模式不写盘。
+// 这样意外断电把 config.json 写坏时，飞书 AppID / 密钥 / 绑定群不会再被空模板冲掉。
+async function loadPersistedConfig() {
+  const primaryExists = existsSync(configPath);
+  const primary = await readJson(configPath);
+  const primaryReadOk = !jsonReadErrors.has(configPath);
+  const backupExists = existsSync(configBackupPath);
+  const backup = backupExists ? await readJson(configBackupPath) : {};
+  const backupReadOk = backupExists && !jsonReadErrors.has(configBackupPath);
+  const decision = decideConfigRecovery({ primary, primaryReadOk, primaryExists, backup, backupReadOk, backupExists });
+  if (decision.source === 'backup') {
+    console.error('[config] 主配置读不出来，已从 config.backup.json 恢复');
+    // 立即把备份写回主文件，避免每次启动都走恢复分支。
+    await atomicJsonWrite(configPath, decision.config).catch(error => console.error('[config restore]', error.message));
+  }
+  if (decision.emergency) {
+    configEmergency = true;
+    console.error('[config] 主配置与备份都读不出来：以默认配置运行，但不写盘（不覆盖原文件）。请人工检查 config.json / config.backup.json');
+  }
+  return decision.config;
+}
+
 let nativeVaultStore = null;
 function getNativeVaultStore() {
   if (!nativeVaultStore) {
@@ -605,10 +766,88 @@ async function sendFeishuResultFile(file, replyTo, taskId) {
   await saveConfig();
 }
 
+// ---- Parallel cross-review -------------------------------------------------
+// An independent model records its own reading of the request BEFORE Codex
+// starts, then checks the finished work against evidence only. Never trust
+// Codex's own summary. Entirely best-effort: it must never break a task.
+const crossReviewIntents = new Map(); // taskId -> { text, at }
+const CROSS_REVIEW_SUFFIX = '\n\n交叉验收：未运行（未检测到 DeepSeek key 或已关闭）';
+
+function crossReviewReady() {
+  return config.crossReviewEnabled !== false && !!readDeepSeekKey();
+}
+
+async function startCrossReviewIntent(taskId, prompt, cwd) {
+  if (!crossReviewReady() || !taskId || !prompt) return;
+  const key = readDeepSeekKey();
+  startCrossReviewIntentAsync({ taskId, prompt, cwd, key, model: config.crossReviewModel || 'deepseek-chat' })
+    .catch(error => console.error('[cross-review intent]', error.message));
+}
+
+async function startCrossReviewIntentAsync({ taskId, prompt, cwd, key, model }) {
+  const brief = await readProjectBrief(cwd);
+  const text = await callDeepSeek({ key, model, prompt: buildIntentPrompt({ prompt, cwd, brief }), timeoutMs: 45000 });
+  crossReviewIntents.set(taskId, { text: String(text).trim(), at: Date.now() });
+  if (crossReviewIntents.size > 200) crossReviewIntents.delete(crossReviewIntents.keys().next().value);
+}
+
+async function finishCrossReview({ taskId, finalText = '', cwd = '', status = 'completed', promptOverride = '' }) {
+  if (!crossReviewReady() || status !== 'completed') return;
+  const key = readDeepSeekKey();
+  const task = taskId ? tasks.get(taskId) : null;
+  const prompt = String(promptOverride || task?.prompt || '');
+  if (!prompt) return;
+  finishCrossReviewAsync({ taskId, prompt, finalText, cwd, key, model: config.crossReviewModel || 'deepseek-chat' })
+    .catch(error => console.error('[cross-review finish]', error.message));
+}
+
+async function finishCrossReviewAsync({ taskId, prompt, finalText, cwd, key, model }) {
+  const intent = crossReviewIntents.get(taskId)?.text || '';
+  crossReviewIntents.delete(taskId);
+  const [brief, evidence, newFiles] = await Promise.all([
+    readProjectBrief(cwd),
+    collectEvidence({ cwd, finalText, execFile }),
+    collectNewFiles({ cwd, execFile }),
+  ]);
+  const review = await callDeepSeek({ key, model,
+    prompt: buildReviewPrompt({ prompt, intent, cwd, brief, newFiles, ...evidence, finalText }), timeoutMs: 60000 });
+  const verdict = reviewVerdict(review);
+  const fact = extractBriefFact(review);
+  let briefUpdated = false;
+  if (fact) briefUpdated = await appendBriefFact({ cwd, fact });
+  const report = formatReport({ intent, review, taskId, status: 'completed', cwd })
+    + (briefUpdated ? `\n\n【项目简报已更新】${fact}` : '');
+  const verdictLabel = verdict === 'fail' ? '证据缺口较多' : verdict === 'conditional' ? '部分缺证据' : verdict === 'pass' ? '证据齐全' : '记录不完整';
+
+  // Full evidence record stays on disk as a reference for whoever executes.
+  // Only a one-line, plain-language summary goes to the user.
+  try {
+    const dir = path.join(appDir, 'cross-reviews');
+    await fs.mkdir(dir, { recursive: true });
+    const reportPath = path.join(dir, `${Date.now()}-${String(taskId).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 60)}.md`);
+    await fs.writeFile(reportPath, report, 'utf8');
+  } catch (error) { console.error('[cross-review save]', error.message); }
+
+  // Cross-review never sends anything back to Codex. It records observations
+  // only; the executor verifies and decides on its own.
+  const summary = humanSummary({ verdict, review });
+  const project = projectLabel(cwd);
+  try {
+    await notify(`【${project}】交叉核对${verdictLabel}：${summary}（记录已存档）`, { appName: '交叉验收', taskId, notificationType: 'task_completed' });
+  } catch (error) { console.error('[cross-review notify]', error.message); }
+}
+
 async function notifyTurnResult(text, { taskId, turnId, finalText, imagePaths = [], htmlPaths = [], cwd = '' }) {
   if (!await markCodexTurnComplete(turnId)) return;
   const quota = await currentQuotaText();
   const resultType=/\n\n状态：失败\s*$/.test(text)?'task_failed':'task_completed';
+  if (resultType === 'task_completed') finishCrossReview({ taskId, finalText, cwd, status: 'completed' });
+  // 托管：任务真正完成（完成通知已发出）后，自动发下一句推进话术。
+  // 只有 resultType==='completed' 才推进；排队/重连/429 根本走不到这里，天然满足「那时不动」。
+  if (resultType === 'task_completed' && typeof caretakerOnTaskComplete === 'function') {
+    if (typeof bumpCaretaker === 'function') bumpCaretaker('completed');
+    caretakerOnTaskComplete({ taskId, cwd, finalText }).catch(error => console.error('[caretaker completion]', error.message));
+  }
   const notice = await notify(`${text}\n\n${quota}`, { appName: 'Codex 任务', taskId, notificationType:resultType });
   if (!notice.ok || !notice.messageId) return;
   // Codex often returns generated images as ordinary Markdown links rather
@@ -1122,7 +1361,7 @@ async function resolveFeishuReplyThread(message) {
   return threadId;
 }
 
-async function continueThreadFromFeishu(threadId, input, { manual = false } = {}) {
+async function continueThreadFromFeishu(threadId, input, { manual = false, noTakeover = false } = {}) {
   threadId=canonicalCodexThreadId(threadId);
   if (manual) codexSessionAutoTakeoverThreads.delete(String(threadId));
   if (typeof rememberActiveThread === 'function') rememberActiveThread(threadId);
@@ -1133,6 +1372,9 @@ async function continueThreadFromFeishu(threadId, input, { manual = false } = {}
     return task;
   } catch (error) {
     if (!isActiveWriterError(error) || !await isCodexDesktopRunning()) throw error;
+    // 托管自动推进绝不关用户的桌面 Codex（2026-12-14）：撞到占用就跳过，
+    // 让桌面端自己跑完；否则就是用户看到的「任务一完成窗口突然没了、进后台」。
+    if (noTakeover) throw Error('DESKTOP_BUSY_SKIP: 桌面 Codex 正在使用这个对话，跳过自动推进，不打断你。');
   }
 
   await closeCodexDesktop();
@@ -2579,6 +2821,347 @@ async function checkQuotaNotices() {
   }
 }
 
+// 重置卡到期前自动用掉：不可逆操作，判据集中在 autoredeem.mjs。
+// 挂在 15 秒巡检里（不依赖账号刷新），进入窗口只处理一次，成功后持久化去重。
+// ============== 托管 / 夜间托管（caretaker）==================
+// 手动开 = 托管，立即全天生效；勾选「到点自动开启」= 夜间托管，按时段自动开关。
+// 原则：只在任务「真正完成」时动手；排队 / 重连 / 429 一律不碰（那时让重试器去点）。
+// 两个动作都做成 fire-and-forget，绝不阻塞完成通知和飞书消息。
+const caretakerInFlight = new Set();
+
+// 进入/退出托管：状态翻转时给飞书发一条，让用户随时知道机器在不在替他干活。
+// 15 秒巡检调用；内存态，重启后按当前状态重新对齐（不在重启时空发一条）。
+let lastCaretakerActive = null;
+let lastCaretakerLabel = '托管';
+function notifyCaretakerStateChange() {
+  const nowActive = caretakerActive(config);
+  if (lastCaretakerActive === null) { lastCaretakerActive = nowActive; return; } // 首次对齐，不通知
+  if (nowActive === lastCaretakerActive) return;
+  lastCaretakerActive = nowActive;
+  if (nowActive) {
+    // 只有「到点自动开」进的才算夜间托管；手动开的一律叫托管。
+    const scheduled = caretakerAutoOpened === true && inCaretakerWindow(config);
+    const label = scheduled ? '夜间托管（定时）' : '托管';
+    lastCaretakerLabel = label;
+    const window = scheduled ? `${config.caretakerStart || '22:00'}–${config.caretakerEnd || '08:00'}（北京时间）` : '全天（手动开启，立即生效）';
+    notify(`🟣 已进入${label}（${window}）\n这段时间完成任务后会自动推进下一句、额度见底自动接力切号；需要拿主意的我会自己挑推荐方案，记进早上报告，不叫醒你。浮窗左上角会出现紫色「托」标。`, { appName: label, notificationType: 'caretaker_start' }).catch(error => console.error('[caretaker enter notice]', error.message));
+  } else {
+    notify(`⚪ 已退出${lastCaretakerLabel}\n现在不会自动推进、不会切号，也不会动你桌面上的 Codex。`, { appName: lastCaretakerLabel, notificationType: 'caretaker_stop' }).catch(error => console.error('[caretaker exit notice]', error.message));
+  }
+}
+
+// 锁屏即时通知（2026-12-15）：watcher 检测到锁屏只记进状态，之前没人发消息。
+// 这里按 lockEvents 增量发飞书——锁屏当下就发，不等早报。
+let lastLockEventsSeen = null;
+function notifyLockChange() {
+  const state = desktopRetryState();
+  const events = Number(state.lockEvents) || 0;
+  if (lastLockEventsSeen === null) { lastLockEventsSeen = events; return; } // 首次对齐，不补发旧的
+  if (events <= lastLockEventsSeen) return;
+  lastLockEventsSeen = events;
+  notify(`🔒 电脑刚进入了锁屏\n时间：${new Date().toLocaleString('zh-CN')}\n\n锁屏后 Codex 没法自动解锁、任务会停住。需要继续托管的话，请解锁电脑。`, { appName: '托管', notificationType: 'caretaker_lock' }).catch(error => console.error('[caretaker lock notice]', error.message));
+}
+
+// 夜间托管（定时自动，2026-12-15）：勾选 caretakerAutoSchedule 后，巡检按时段自动
+// 开/关总开关。只关掉「自动开起来的那一次」，用户手动开的「托管」不碰。
+let caretakerAutoOpened = false;
+function runCaretakerAutoSchedule() {
+  if (config.caretakerAutoSchedule !== true) return;
+  if (caretakerAutoScheduleShouldEnable(config)) {
+    if (config.caretakerEnabled !== true) {
+      config.caretakerEnabled = true;
+      caretakerAutoOpened = true;
+      saveConfig().catch(error => console.error('[caretaker auto-open save]', error.message));
+      console.log('[caretaker auto-open] 到点自动进入夜间托管（定时）');
+    }
+  } else if (caretakerAutoScheduleShouldDisable(config)) {
+    if (config.caretakerEnabled === true && caretakerAutoOpened) {
+      config.caretakerEnabled = false;
+      caretakerAutoOpened = false;
+      saveConfig().catch(error => console.error('[caretaker auto-close save]', error.message));
+      console.log('[caretaker auto-close] 出时段自动退出夜间托管（定时）');
+    }
+  }
+}
+
+// 晨间报告（2026-12-15）：北京时间 08:00 后首次巡检，把昨晚托管的一天统计
+// 发到飞书。用 caretakerMorningReportDay 去重，同一托管日只发一次；没有托管
+// 数据就不发，免得每天早上骚扰。
+function shanghaiNowParts(nowMs = Date.now()) {
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(new Date(nowMs));
+  const hour = Number(parts.find(p => p.type === 'hour')?.value || 0) % 24;
+  const minute = Number(parts.find(p => p.type === 'minute')?.value || 0);
+  return { hour, minute };
+}
+function maybeSendMorningReport() {
+  const { hour } = shanghaiNowParts();
+  if (hour < 8 || hour >= 12) return; // 早上 8–12 点之间发，错过就那天不补，避免中午/晚上乱发
+  const stats = config.caretakerStats;
+  if (!stats || !stats.startedAt) return; // 昨晚没托管，不发
+  const dayKey = stats.dayKey || '';
+  if (!dayKey || config.caretakerMorningReportDay === dayKey) return; // 这天已发过
+  config.caretakerMorningReportDay = dayKey;
+  saveConfig().catch(error => console.error('[caretaker morning report save]', error.message));
+  const decisions = Array.isArray(config.caretakerDecisions) ? config.caretakerDecisions.filter(d => d && dayKey === caretakerDayKey(d.at || 0)).slice(0, 10) : [];
+  let text = `🌅 早上好，昨晚的托管报告来啦\n${formatCaretakerSummary(stats, Date.now(), desktopRetryState())}`;
+  if (decisions.length) {
+    text += `\n\n🤔 我自己拍板的事（${decisions.length} 件，你过目）：`;
+    for (const d of decisions) {
+      text += `\n• ${d.summary || d.kind || '一项决策'}${d.recommendation ? `\n  我采用：${d.recommendation}` : ''}`;
+    }
+  }
+  notify(text, { appName: '托管', notificationType: 'caretaker_morning_report' }).catch(error => console.error('[caretaker morning report]', error.message));
+}
+
+// 自动预热（2026-12-15）：多号用户想提前把空闲号的 5 小时窗口开起来，免得临时切号还要等。
+// 关键克制：窗口正在计时的号一律不碰（预热不会让重置更快，只会白烧额度）；
+// 周额度耗尽、额度读不到、刚预热过的号也跳过。全程跑在一次性隔离进程里，不碰桌面窗口。
+let lastAutoWarmupCheckAt = 0;
+let autoWarmupInFlight = false;
+async function checkAutoWarmup() {
+  if (config.autoWarmupEnabled !== true || autoWarmupInFlight) return;
+  autoWarmupInFlight = true;
+  try {
+    const now = Date.now();
+    const interval = Math.max(5, Math.min(240, Number(config.autoWarmupIntervalMinutes) || 30));
+    if (now - lastAutoWarmupCheckAt < interval * 60000) return;
+    if (loginBusy()) { await appendWarmupLog('自动预热跳过：正在登录其它账号', 'WARN'); return; }
+    // 服务刚起来时账号快照可能还没加载完：空跑不能占掉 30 分钟冷却，否则第一轮永远被跳过。
+    const candidates = accounts.filter(account => account && account.is_active !== true && String(account.id || ''));
+    if (!candidates.length) return;
+    lastAutoWarmupCheckAt = now;
+
+    const lastMap = config.autoWarmupLastAt && typeof config.autoWarmupLastAt === 'object' ? { ...config.autoWarmupLastAt } : {};
+    const done = [];
+    const skipped = [];
+    for (const account of candidates) {
+      const id = String(account.id || '');
+      const name = account.display_name || account.name || id;
+      // 判定必须用实时额度，不能用 account.usage 内存快照：快照滞后会把「窗口其实在计时」
+      // 看成「窗口已过期/空的」，于是每 30 分钟白发一次请求、白烧额度还刷通知。
+      // readNativeUsage(entry, true) 走隔离临时进程读官方额度接口，force=true 跳过 4 分钟缓存；
+      // 只读不启动对话，不碰用户桌面的 Codex。读不到就跳过本轮，绝不靠旧账放行。
+      let usage = { ...(account.usage || {}) };
+      try {
+        const entry = await nativeAccountEntry(id);
+        const fresh = await readNativeUsage(entry, true);
+        if (fresh && !fresh.error) usage = { ...fresh };
+        else {
+          const detail = fresh?.error ? `：${humanError(fresh.error)}` : '';
+          skipped.push(`${name}（实时额度读不到，跳过${detail}）`);
+          await appendWarmupLog(`自动预热跳过 ${name}：实时额度读不到${detail}，本轮不靠旧快照放行`, 'WARN');
+          continue;
+        }
+      } catch (error) {
+        skipped.push(`${name}（实时额度读取失败，跳过）`);
+        await appendWarmupLog(`自动预热跳过 ${name}：实时额度读取失败 ${humanError(error)}，本轮不靠旧快照放行`, 'WARN');
+        continue;
+      }
+      const decision = autoWarmupDecision(usage, { now, lastAt: lastMap[id], intervalMinutes: interval, accountName: name });
+      if (decision.action !== 'run') {
+        skipped.push(`${name}（${decision.reason}）`);
+        await appendWarmupLog(`自动预热跳过 ${name}：5h 已用 ${usage.primary_used_percent ?? '?'}% · 周已用 ${usage.secondary_used_percent ?? '?'}% · 重置 ${fmtWarmupClock(usage.primary_resets_at)} · 判定 ${decision.reason} · ${decision.message}`);
+        continue;
+      }
+      try {
+        const result = await warmupNativeAccount(id);
+        // after 同样实时读：预热后内存快照可能还没刷新，用它验证会把「其实启动了」误报成没启动。
+        let after = {};
+        try {
+          const again = await readNativeUsage(await nativeAccountEntry(id), true);
+          if (again && !again.error) after = { ...again };
+        } catch (error) {
+          await appendWarmupLog(`自动预热后实时额度读取失败 ${name}：${humanError(error)}`, 'WARN');
+        }
+        if (!Object.keys(after).length) after = { ...(accounts.find(item => String(item.id) === id)?.usage || {}) };
+        const verdict = verifyWarmupWindow(usage, after, { name: result.name || name });
+        lastMap[id] = now;
+        await appendWarmupLog(`自动预热 ${name}：${verdict.started ? '窗口已启动' : '窗口未启动'}/${verdict.reason} · 重置 ${fmtWarmupClock(after.primary_resets_at)}`, verdict.started ? 'INFO' : 'WARN');
+        done.push(describeWarmupWindow(after, { now, name: result.name || name, started: verdict.started, reason: verdict.reason }));
+      } catch (error) {
+        await appendWarmupLog(`自动预热失败 ${name}：${humanError(error)}`, 'ERROR');
+        skipped.push(`${name}（临时失败，下轮再试）`);
+      }
+    }
+    config.autoWarmupLastAt = lastMap;
+    saveConfig().catch(error => console.error('[auto warmup save]', error.message));
+
+    // 没有真正发出预热就完全静默：跳过原因已逐条写进 warmup.log，可随时查，
+    // 但不再每 30 分钟推一条「没预热」通知刷屏。只有真发出请求时才通知。
+    if (!done.length) return;
+    let text = `🔥 自动预热检查完成（间隔 ${interval} 分钟）\n`;
+    text += `已发出 ${done.length} 个：\n${done.map(line => `• ${line}`).join('\n')}`;
+    if (skipped.length) text += `\n\n跳过 ${skipped.length} 个：${skipped.slice(0, 6).join('、')}${skipped.length > 6 ? '…' : ''}`;
+    text += '\n\n预热跑在独立临时进程里，没有关你正在用的 Codex；预热也不会让额度重置得更快。';
+    notify(text, { appName: '自动预热', notificationType: 'auto_warmup' }).catch(error => console.error('[auto warmup notice]', error.message));
+  } finally {
+    autoWarmupInFlight = false;
+  }
+}
+
+// 本次托管统计：先按托管日重置，再改计数；每次都落盘，重启/早上都读得到。
+function bumpCaretaker(field) {
+  const ensured = ensureCaretakerStats(config.caretakerStats);
+  if (ensured.changed) config.caretakerStats = ensured.stats;
+  config.caretakerStats = bumpCaretakerStat(config.caretakerStats, field);
+  saveConfig().catch(error => console.error('[caretaker stats save]', error.message));
+}
+
+// 每次 15 秒巡检采样额度，累计「本次托管用了多少」。
+function sampleCaretakerQuota() {
+  if (config.caretakerEnabled !== true) return;
+  const ensured = ensureCaretakerStats(config.caretakerStats);
+  let next = ensured.stats;
+  // 新的托管日：把重试器当前累计 hits 记为基线，之后算增量。
+  if (ensured.changed) next = { ...next, retryHitsBaseline: Number(desktopRetryState().hits) || 0 };
+  next = accumulateQuotaUsage(next, accounts);
+  next = syncRetryCount(next, Number(desktopRetryState().hits) || 0);
+  if (ensured.changed || next.quotaPrimary !== ensured.stats.quotaPrimary || next.quotaWeekly !== ensured.stats.quotaWeekly
+      || next.retries !== ensured.stats.retries
+      || JSON.stringify(next.samples) !== JSON.stringify(ensured.stats.samples)) {
+    config.caretakerStats = next;
+    saveConfig().catch(error => console.error('[caretaker quota sample save]', error.message));
+  }
+}
+
+// 任务真正完成后的推进：先抠出决策记进晨间报告，再判断要不要发下一句。
+async function caretakerOnTaskComplete({ taskId, cwd = '', finalText = '' }) {
+  // 2026-12-14：总开关 + 生效时段双门。白天/时段外一律不推进，避免抢走你的桌面 Codex。
+  if (!caretakerActive(config) || config.caretakerNightPilotEnabled !== true) return;
+  const id = canonicalCodexThreadId(taskId);
+  if (!id) return;
+  // 需拍板 / 需人工：记进报告让用户知情，但不叫醒他（话术已让 Codex 自己挑方案做掉）。
+  const notes = parseDecisionNotes(finalText);
+  if (notes.length) {
+    const records = notes.map(note => decisionRecord({ threadId: id, cwd, note }));
+    config.caretakerDecisions = [...records, ...(Array.isArray(config.caretakerDecisions) ? config.caretakerDecisions : [])].slice(0, 100);
+    saveConfig().catch(error => console.error('[caretaker decision save]', error.message));
+    const brief = notes.map(n => `· ${n.summary}${n.recommendation ? `（已按推荐：${n.recommendation}）` : ''}`).join('\n');
+    notify(`托管：本轮有 ${notes.length} 处需要拿主意的，我没叫你，已按推荐方案处理并记进早上报告\n${brief}`, { appName: '托管', taskId: id }).catch(error => console.error('[caretaker decision notice]', error.message));
+  }
+
+  const idleRounds = Number(config.caretakerIdleRounds?.[id] || 0);
+  const decision = advanceDecision({
+    enabled: true, status: 'completed', finalText,
+    idleRounds, maxIdleRounds: Number(config.caretakerMaxIdleRounds ?? 2),
+    busyCount: activeTaskCount(), quotaOk: true,
+  });
+  if (!decision.should) {
+    if (decision.stop) {
+      notify(`托管已暂停自动推进\n对话：${id}\n连续 ${idleRounds} 轮没有实质产出，判断是卡住了。已停下，避免空转浪费额度。剩下的留给你早上处理。`, { appName: '托管', taskId: id }).catch(() => {});
+    }
+    return;
+  }
+  // 空转轮数：有实质产出清零，否则 +1。
+  const nextIdle = decision.substantive ? 0 : idleRounds + 1;
+  config.caretakerIdleRounds = { ...(config.caretakerIdleRounds || {}), [id]: nextIdle };
+  saveConfig().catch(error => console.error('[caretaker idle save]', error.message));
+
+  if (caretakerInFlight.has(id)) return;
+  caretakerInFlight.add(id);
+  try {
+    await continueThreadFromFeishu(id, [{ type: 'text', text: ADVANCE_PROMPT }], { manual: true, noTakeover: true });
+    rememberActiveThread(id);
+    bumpCaretaker('advances');
+  } catch (error) {
+    if (/DESKTOP_BUSY_SKIP/.test(error?.message || '')) {
+      console.log('[caretaker advance] skipped: desktop Codex busy, leaving it alone');
+    } else {
+      console.error('[caretaker advance]', humanError(error));
+      notify(`托管发下一句没成功\n对话：${id}\n${humanError(error)}\n\n已停下，不会重试以免刷屏。`, { appName: '托管', taskId: id }).catch(() => {});
+    }
+  } finally {
+    caretakerInFlight.delete(id);
+  }
+}
+
+// 15 秒巡检里的额度接力：当前号 5h 见底 + 没有别的窗口在跑 -> 切到有额度的号。
+// 只在没有任务在跑时动手；切号会重启引擎，打断正在跑的对话。
+async function checkCaretakerQuota() {
+  // 2026-12-14：切号同样只在托管时段内做，白天绝不关你的 Codex。
+  if (!caretakerActive(config) || config.caretakerQuotaEnabled !== true) return;
+  if (loginBusy()) return;
+  const active = accounts.find(account => account.is_active);
+  if (!active) return;
+  const others = accounts.filter(account => !account.is_active);
+  const decision = quotaCaretakerDecision({
+    active, others, now: Date.now(),
+    perWorkday: Number(config.caretakerWeeklyReservePerWorkday ?? 10),
+    primaryReserve: Number(config.caretakerPrimaryReserve ?? 30),
+    busyCount: activeTaskCount(),
+  });
+  if (!decision.should) return;
+  const target = decision.target;
+  const key = String(target.id);
+  if (caretakerInFlight.has(`switch:${key}`)) return;
+  caretakerInFlight.add(`switch:${key}`);
+  const name = accountDisplayName(target);
+  const activeName = accountDisplayName(active);
+  try {
+    await performQuotaSwitch(target, { continueAfter: false });
+    bumpCaretaker('switches');
+    notify(`托管：${activeName} 的 5 小时额度用完了，已自动切到 ${name}\n给同事留的额度也守住了（每个工作日留 ${config.caretakerWeeklyReservePerWorkday ?? 10}%）。下一句推进话术会接着发。`, { appName: '托管' }).catch(error => console.error('[caretaker switch notice]', error.message));
+    // 切完号后，把最近那个对话接着往下推。
+    const lastId = canonicalCodexThreadId(config.lastActiveThreadId);
+    if (lastId) {
+      await continueThreadFromFeishu(lastId, [{ type: 'text', text: ADVANCE_PROMPT }], { manual: true, noTakeover: true });
+      rememberActiveThread(lastId);
+    }
+  } catch (error) {
+    if (!/DESKTOP_BUSY_SKIP/.test(error?.message || '')) {
+      notify(`托管自动切号没成功\n${humanError(error)}\n\n已停下，不会重试以免乱切。`, { appName: '托管' }).catch(() => {});
+    }
+  } finally {
+    caretakerInFlight.delete(`switch:${key}`);
+  }
+}
+
+async function checkAutoRedeemCredits() {
+  if (config.resetCreditAutoRedeem !== true) return;
+  if (loginBusy()) return;
+  const lead = Number(config.resetCreditAutoRedeemLeadMinutes);
+  const processed = config.autoRedeemProcessed && typeof config.autoRedeemProcessed === 'object' && !Array.isArray(config.autoRedeemProcessed)
+    ? config.autoRedeemProcessed : {};
+  const now = Date.now();
+  for (const account of accounts) {
+    const decision = autoRedeemDecision(account, {
+      now, leadMinutes: Number.isFinite(lead) && lead > 0 ? lead : 10,
+      processed: Object.keys(processed), enabled: true,
+    });
+    if (!decision.should || !decision.key) continue;
+    if (autoRedeemInProgress.has(decision.key)) continue;
+    autoRedeemInProgress.add(decision.key);
+    const name = accountDisplayName(account);
+    // 马上标记，避免同一批卡在兑换的十几秒里被巡检重复触发。
+    processed[decision.key] = now;
+    config.autoRedeemProcessed = processed;
+    saveConfig().catch(error => console.error('[auto redeem save]', error.message));
+    try {
+      await appendResetCreditLog(`自动使用开始：${name} · ${decision.count} 次 · ${new Date(decision.expiryMs).toISOString()} 到期 · key=${decision.key}`);
+      const result = await redeemNativeReset(String(account.id), { idempotencyKey: decision.key });
+      await appendResetCreditLog(`自动使用完成：${name} · ${result.channel} · ok=${result.ok} · uncertain=${result.uncertain} · ${result.message}`);
+      if (result.ok) {
+        const verified = result.verdict?.ok;
+        if (verified) bumpCaretaker('redeems');
+        await notify(
+          verified
+            ? `【${name}】重置卡快到期，已自动用掉\n核对：${result.verdict.evidence}\n\n这是到期前自动执行的（默认开启），可在网页「通知管理 → 重置卡到期自动使用」关掉。`
+            : `【${name}】重置卡快到期，自动用掉了但没读到变化\n${result.message}\n\n别急着重试，先到 Codex 的 /usage 里核对。`,
+          { appName: 'Codex 额度' },
+        );
+      } else {
+        await notify(`【${name}】重置卡快到期，自动使用没成功\n${result.message}\n\n可在网页关掉「重置卡到期自动使用」，改用手动「用重置」。`, { appName: 'Codex 额度' });
+      }
+    } catch (error) {
+      const reason = humanError(error);
+      await appendResetCreditLog(`自动使用失败：${name} · ${reason}`);
+      await notify(`【${name}】重置卡快到期，自动使用出了点问题\n${reason}\n\n没有证据表明次数被扣，先到 Codex 的 /usage 里核对。`, { appName: 'Codex 额度' });
+    } finally {
+      autoRedeemInProgress.delete(decision.key);
+    }
+  }
+}
+
 function activeQuotaSnapshot() {
   const account = accounts.find(item => item.is_active);
   const used = Number(account?.usage?.primary_used_percent);
@@ -2699,6 +3282,18 @@ function observeSessionPrompt(event, threadId) {
   const raw = parts.join('\n');
   const title = conversationTitle(raw);
   if (!title) return;
+  if (crossReviewReady()) {
+    // "继续" alone carries no acceptance criteria. Keep the last few real
+    // instructions so the reviewer knows what the ongoing task actually is.
+    const prior = desktopReviewPrompts.get(threadId) || [];
+    const filler = /^(继续|往下推进|接着|做吧|go|ok|嗯|好的|可以|对)[。.!！～~\s]*$/i.test(raw.trim());
+    if (!filler || prior.length === 0) {
+      prior.push(raw.slice(0, 1200));
+      if (prior.length > 5) prior.shift();
+      desktopReviewPrompts.set(threadId, prior);
+      if (desktopReviewPrompts.size > 200) desktopReviewPrompts.delete(desktopReviewPrompts.keys().next().value);
+    }
+  }
   const previous = sessionActivities.get(threadId) || { id: threadId, source: 'desktop', status: 'unknown', title: '', cwd: '' };
   if (!previous.title || previous.title === 'Codex') previous.title = title.slice(0, 100);
   sessionActivities.set(threadId, previous);
@@ -2885,7 +3480,7 @@ async function processCodexSessionAppend(file) {
       // The watcher is already pressing Retry on the user's behalf, so a
       // capacity failure is the normal state, not news. Stay quiet and only
       // speak up when it has been stuck for a while.
-      if (capacityFailure && config.desktopRetryAutoClick === true) {
+      if (capacityFailure && desktopRetryEnabled(config)) {
         const silenceKey = String(threadId);
         const quietMs = Math.min(120, Math.max(1, Number(config.desktopRetryQuietMinutes) || 10)) * 60000;
         const seen = capacityRetrySilence.get(silenceKey);
@@ -3193,7 +3788,11 @@ class CodexServer {
     const p = msg.params || {}; const id = p.threadId;
     if (id && tasks.has(id)) {
       const task = tasks.get(id); task.lastEventAt = Date.now();
-      if (msg.method === 'turn/started' && p.turn?.id) { this.turns.set(id, p.turn.id); task.turnOutput = ''; task.turnFinalText = ''; task.turnImagePaths = []; task.turnHtmlPaths = []; }
+      if (msg.method === 'turn/started' && p.turn?.id) {
+        this.turns.set(id, p.turn.id); task.turnOutput = ''; task.turnFinalText = ''; task.turnImagePaths = []; task.turnHtmlPaths = [];
+        // One intent per turn. Auto-continues reuse the previous reading.
+        if (!crossReviewIntents.has(id)) startCrossReviewIntent(id, task.prompt, task.cwd);
+      }
       if (msg.method?.includes('agentMessage/delta')) { task.output += p.delta || ''; task.turnOutput = (task.turnOutput || '') + (p.delta || ''); }
       if (msg.method === 'item/completed' && p.item?.type === 'imageGeneration' && p.item.savedPath) task.turnImagePaths = [...new Set([...(task.turnImagePaths || []), String(p.item.savedPath)])].slice(0, 6);
       if (msg.method === 'item/completed' && p.item?.savedPath && /\.html?$/i.test(String(p.item.savedPath))) task.turnHtmlPaths = [...new Set([...(task.turnHtmlPaths || []), String(p.item.savedPath)])].slice(0, 6);
@@ -3545,7 +4144,8 @@ async function handle(req, res) {
         return send(res,200,{ok:verdict.started,started:verdict.started,skipped:false,...result,reason:verdict.reason,window:{resetAt:verdict.resetAt,startedAt:verdict.startedAt,beforeResetAt:verdict.beforeResetAt,afterResetAt:verdict.afterResetAt},message:verdict.message,logPath:warmupLogPath});
       }catch(error){
         const reason=humanError(error);
-        const hint=isTransientWarmupError(error)?'这像是网络或超时问题，检查 VPN / 网络后再点一次即可。':'';
+        // 临时失败已经在隔离进程里自动重试过 3 次；明确告诉用户没有碰他的窗口。
+        const hint=isTransientWarmupError(error)?'这是服务临时繁忙或网络波动，已经自动重试 3 次都没成功。预热跑在独立临时窗口里，没有关你正在用的 Codex；稍后再点一次即可。':'';
         await appendWarmupLog(`${name} 预热失败：${reason}`,'ERROR');
         return send(res,200,{ok:false,skipped:false,error:reason,logPath:warmupLogPath,message:`【${name}】预热没成功：${reason}\n这次没有启动 5 小时窗口，也没有提前重置。${hint}\n原因已记入 ${warmupLogPath}`});
       }
@@ -3607,7 +4207,7 @@ async function handle(req, res) {
       await saveConfig(); return send(res,200,{ok:true});
     }
     if (req.method==='GET'&&u.pathname==='/api/notifications/settings') {
-      return send(res,200,{rules:notificationRules.map(rule=>({...rule,enabled:notificationEnabled(config,rule.id)})),resetReminderLeadMinutes:resetReminderLeads(config),stallMinutes:Number(config.stallMinutes)||3,wasteReminderLeadMinutes:Number(config.wasteReminderLeadMinutes)||30,wasteReminderMinPercent:Number(config.wasteReminderMinPercent)||30,quietHoursEnabled:!!config.quietHoursEnabled,quietHoursStart:config.quietHoursStart||'22:00',quietHoursEnd:config.quietHoursEnd||'08:00',quietHoursActive:!!inQuietHours(config)});
+      return send(res,200,{rules:notificationRules.map(rule=>({...rule,enabled:notificationEnabled(config,rule.id)})),resetReminderLeadMinutes:resetReminderLeads(config),stallMinutes:Number(config.stallMinutes)||3,wasteReminderLeadMinutes:Number(config.wasteReminderLeadMinutes)||30,wasteReminderMinPercent:Number(config.wasteReminderMinPercent)||30,resetCreditAutoRedeem:config.resetCreditAutoRedeem===true,resetCreditAutoRedeemLeadMinutes:Number(config.resetCreditAutoRedeemLeadMinutes)||10,quietHoursEnabled:!!config.quietHoursEnabled,quietHoursStart:config.quietHoursStart||'22:00',quietHoursEnd:config.quietHoursEnd||'08:00',quietHoursActive:!!inQuietHours(config),caretakerEnabled:config.caretakerEnabled===true,caretakerActive:caretakerActive(config),caretakerInWindow:inCaretakerWindow(config),caretakerQuotaEnabled:config.caretakerQuotaEnabled!==false,caretakerNightPilotEnabled:config.caretakerNightPilotEnabled!==false,caretakerAutoSchedule:config.caretakerAutoSchedule===true,caretakerWindowEnabled:config.caretakerWindowEnabled!==false,caretakerStart:config.caretakerStart||'22:00',caretakerEnd:config.caretakerEnd||'08:00',caretakerWeeklyReservePerWorkday:Number(config.caretakerWeeklyReservePerWorkday??10),caretakerPrimaryReserve:Number(config.caretakerPrimaryReserve??30),caretakerMaxIdleRounds:Number(config.caretakerMaxIdleRounds??2),autoWarmupEnabled:config.autoWarmupEnabled===true,autoWarmupIntervalMinutes:Number(config.autoWarmupIntervalMinutes)||30,caretakerDecisions:Array.isArray(config.caretakerDecisions)?config.caretakerDecisions.slice(0,30):[],caretakerStats:config.caretakerStats&&typeof config.caretakerStats==='object'?config.caretakerStats:null,caretakerSummary:formatCaretakerSummary(config.caretakerStats, Date.now(), desktopRetryState()),desktopRetry:desktopRetryState()});
     }
     if (req.method==='POST'&&u.pathname==='/api/notifications/settings') {
       const changes=validateNotificationSettings(data);
@@ -4293,10 +4893,13 @@ async function recoverUpdateState() {
 }
 
 async function main() {
-  const storedConfig = await readJson(configPath);
-  config = { ...defaultConfig, ...storedConfig, ...migrateQuietHours(storedConfig) };
+  const storedConfig = await loadPersistedConfig();
+  const quietMigration = migrateQuietHours(storedConfig);
+  const autoRedeemMigration = migrateAutoRedeem(storedConfig);
+  const caretakerMigration = migrateCaretaker(storedConfig);
+  config = { ...defaultConfig, ...storedConfig, ...quietMigration, ...autoRedeemMigration, ...caretakerMigration };
   // 旧配置里继承来的关闭状态已升级为默认开启，回写一次让标记落盘；之后用户手动开关都尊重。
-  if (migrateQuietHours(storedConfig).quietHoursEnabled) saveConfig().catch(() => {});
+  if (quietMigration.quietHoursEnabled || autoRedeemMigration.resetCreditAutoRedeem || caretakerMigration.caretakerEnabled) saveConfig().catch(() => {});
   // Before anything else: confirm a finished in-place update, or undo a broken one.
   await recoverUpdateState();
   if (storedConfig.feishuTopicRootSchemaVersion !== 2) {
@@ -4432,6 +5035,22 @@ async function main() {
     if (Date.now() - lastAccountRefreshAt > config.quotaRefreshMinutes * 60000) {
       try { await refreshAccounts(); } catch (e) { console.error('[accounts]', e.message); }
     }
+    // 重置卡到期自动使用：兑换要十几秒，别阻塞 15 秒巡检；内部有防并发与去重。
+    checkAutoRedeemCredits().catch(e => console.error('[auto redeem]', e.message));
+    // 托管额度接力：5h 见底自动切号；只在无其它窗口在跑时动手，内部有防并发。
+    checkCaretakerQuota().catch(e => console.error('[caretaker quota]', e.message));
+    // 自动预热：按间隔检查空闲号，只发一次最小请求；绝不关桌面窗口。
+    checkAutoWarmup().catch(e => console.error('[auto warmup]', e.message));
+    // 采样本次托管额度消耗 + 同步重试次数（纯内存计算，落盘节流）。
+    sampleCaretakerQuota();
+    // 进入/退出托管飞书提醒（状态翻转才发，静默时段按通知规则走）。
+    notifyCaretakerStateChange();
+    // 到点自动开/关（勾选后才动；手动开的不会按时段关掉）。
+    runCaretakerAutoSchedule();
+    // 锁屏即时通知（检测到了立刻发，不等早报）。
+    notifyLockChange();
+    // 早上 8–12 点发一次昨晚托管报告（同一托管日只发一次）。
+    maybeSendMorningReport();
   }, 15000);
   process.on('SIGINT', () => { stopDesktopRetryWatcher(); codex.close(); try { codexSessionWatcher?.close(); } catch {} try { feishuWsClient?.close({ force: true }); } catch {} try { notificationDb?.close(); } catch {} server.close(); process.exit(0); });
 }

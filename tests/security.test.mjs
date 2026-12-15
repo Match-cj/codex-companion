@@ -7,7 +7,7 @@ import http from 'node:http';
 import { normalizeUpdateMode, DEFAULT_IDLE_SECONDS } from '../update.mjs';
 const source = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
 function accessContext(config = {}) {
-  const context = { config, URL, Buffer, createHash, timingSafeEqual, normalizeUpdateMode, DEFAULT_IDLE_SECONDS };
+  const context = { config, URL, Buffer, createHash, timingSafeEqual, normalizeUpdateMode, DEFAULT_IDLE_SECONDS, readDeepSeekKey: () => '', caretakerActive: () => false, inCaretakerWindow: () => false };
   vm.createContext(context);
   vm.runInContext(source.slice(source.indexOf('const isLoopback ='), source.indexOf('let accounts =')), context);
   return context;

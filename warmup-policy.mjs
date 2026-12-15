@@ -78,11 +78,62 @@ export function warmupDecision(usage, { now = Date.now(), accountName = '' } = {
   };
 }
 
-/** Truthful feedback after a real warm-up, using the freshly read window. */
-export function describeWarmupWindow(usage, { now = Date.now(), name = '' } = {}) {
+/**
+ * 自动预热决策（2026-12-15）：用户要的是「多号用户提前把窗口开起来，不用等切换后再等 5 小时」，
+ * 不是让重置变快。所以：窗口正在计时的号绝不预热（只会白烧额度），周额度用完/额度读不到也不碰；
+ * 只有确实空闲、且距上次自动预热超过间隔的号才放行。返回 action: 'run' | 'skip'。
+ */
+export function autoWarmupDecision({ usage, now = Date.now(), lastAt = 0, intervalMinutes = 30, accountName = '' } = {}) {
+  const base = warmupDecision(usage, { now, accountName });
+  if (base.action === 'skip') {
+    return { ...base, action: 'skip', reason: `auto_${base.reason}`, source: 'auto' };
+  }
+  // 根因修复（2026-12-15）：手动预热用 window_running_idle 放行「额度满、但界面还留着旧窗口时间」
+  // 的空账号，让用户点一次预热核对窗口有没有真的启动。但自动巡检读到的可能是滞后的额度快照
+  // （primary_used_percent=0 或缺失），窗口其实早就在计时——继承这条放行就会每 30 分钟白发一次
+  // 请求、白烧一点额度、还刷一条通知（实测 test-account 一天刷了 6 次，回报全是 window_unchanged）。
+  // 自动预热只允许「确实没有窗口在计时」的账号（no_window / window_expired）。
+  if (base.reason === 'window_running_idle') {
+    return {
+      ...base,
+      action: 'skip',
+      reason: 'auto_window_running_idle',
+      source: 'auto',
+      message: `${accountName ? `【${accountName}】` : ''}窗口时间还在未来、额度快照却显示满格——多半是快照滞后、窗口其实在计时。自动预热不碰它，免得白发请求、白耗额度、还刷通知；确实要核对请手动点预热。`,
+    };
+  }
+  const minutes = Math.max(1, Number(intervalMinutes) || 30);
+  const last = Number(lastAt) || 0;
+  if (last > 0 && now - last < minutes * 60000) {
+    const wait = Math.ceil((minutes * 60000 - (now - last)) / 60000);
+    return {
+      ...base,
+      action: 'skip',
+      reason: 'auto_throttled',
+      source: 'auto',
+      message: `${accountName ? `【${accountName}】` : ''}刚预热过，${wait} 分钟内不再重复，避免白耗额度。`,
+    };
+  }
+  return { ...base, action: 'run', reason: `auto_${base.reason}`, source: 'auto' };
+}
+
+/**
+ * Truthful feedback after a real warm-up, using the freshly read window.
+ * `started` comes from verifyWarmupWindow -- the previous version always said
+ * "from this request" even when the reset timestamp had not moved at all,
+ * which is exactly the misleading message users saw on an already-running
+ * window. When the window did NOT start, say so plainly.
+ */
+export function describeWarmupWindow(usage, { now = Date.now(), name = '', started = true, reason = '' } = {}) {
   const resetAt = numberOrNull(usage?.primary_resets_at) || 0;
   const who = name ? `${name} ` : '';
   if (!resetAt) return `${who}已发送最小预热请求；额度窗口时间还没读回来，稍后会自动刷新。`;
   const startedAt = windowStart(usage);
+  if (!started) {
+    const why = reason === 'window_unchanged'
+      ? '这个窗口本来就在计时'
+      : reason === 'usage_stale' ? '读回来的还是旧额度' : '这次请求没有启动新窗口';
+    return `${who}已发出请求，但窗口没有从这次开始（${why}）。\n当前 5 小时窗口 ${clock(startedAt, now)} 开始 · ${clock(resetAt, now)} 重置，重置时间没变；预热也不会让它提前。`;
+  }
   return `${who}已发送最小请求。\n5 小时窗口 ${clock(startedAt, now)} 开始 · ${clock(resetAt, now)} 重置（从这次请求开始计时，不会因预热提前）。`;
 }
