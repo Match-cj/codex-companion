@@ -45,7 +45,7 @@ import { protectCredential, unprotectCredential } from './credential-crypto.mjs'
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.96';
+const APP_VERSION = '1.0.97';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -2985,6 +2985,12 @@ async function checkAutoWarmup() {
         await appendWarmupLog(`自动预热跳过 ${name}：5h 已用 ${usage.primary_used_percent ?? '?'}% · 周已用 ${usage.secondary_used_percent ?? '?'}% · 重置 ${fmtWarmupClock(usage.primary_resets_at)} · 判定 ${decision.reason} · ${decision.message}`);
         continue;
       }
+      // 限频在「发出请求前」就记账并即时落盘，不管后面成功、失败还是 at capacity：
+      // 之前只在成功后写 lastMap[id]，失败会立刻在下一轮（实测 2 分钟后）重试，绕开 30 分钟冷却狂发。
+      // 即时落盘是为了防止服务在处理中途被关（部署/重启）时丢掉这次记账、下一轮又白发。
+      lastMap[id] = now;
+      config.autoWarmupLastAt = { ...lastMap };
+      saveConfig().catch(error => console.error('[auto warmup cooldown save]', error.message));
       try {
         const result = await warmupNativeAccount(id);
         // after 同样实时读：预热后内存快照可能还没刷新，用它验证会把「其实启动了」误报成没启动。
@@ -2996,10 +3002,13 @@ async function checkAutoWarmup() {
           await appendWarmupLog(`自动预热后实时额度读取失败 ${name}：${humanError(error)}`, 'WARN');
         }
         if (!Object.keys(after).length) after = { ...(accounts.find(item => String(item.id) === id)?.usage || {}) };
-        const verdict = verifyWarmupWindow(usage, after, { name: result.name || name });
-        lastMap[id] = now;
+        const verdict = verifyWarmupWindow(usage, after, { now, name: result.name || name });
         await appendWarmupLog(`自动预热 ${name}：${verdict.started ? '窗口已启动' : '窗口未启动'}/${verdict.reason} · 重置 ${fmtWarmupClock(after.primary_resets_at)}`, verdict.started ? 'INFO' : 'WARN');
-        done.push(describeWarmupWindow(after, { now, name: result.name || name, started: verdict.started, reason: verdict.reason }));
+        // 只把「真的启动了新窗口」推给飞书。window_unchanged / natural_reset / usage_stale
+        // 这些没生效的请求只写日志，不再发那种「已发出请求但窗口没开始」的迷惑消息刷屏。
+        if (verdict.started) {
+          done.push(describeWarmupWindow(after, { now, name: result.name || name, started: verdict.started, reason: verdict.reason }));
+        }
       } catch (error) {
         await appendWarmupLog(`自动预热失败 ${name}：${humanError(error)}`, 'ERROR');
         skipped.push(`${name}（临时失败，下轮再试）`);

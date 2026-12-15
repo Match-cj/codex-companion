@@ -1,10 +1,42 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { verifyWarmupWindow, isTransientWarmupError, warmupRetryDecision } from '../warmup-verify.mjs';
 
 const nowSec = 1_794_360_000;
 const now = nowSec * 1000;
 const HOUR = 3600;
+
+test('a natural reset near the request is NOT reported as this warm-up starting a window', () => {
+  // 真实事故：14:05 发的预热，窗口其实 14:00 自然开始、19:00 自然重置。
+  // before(旧13:59) != after(新19:00)，旧逻辑误报「预热成功·从这次请求开始计时」。
+  const before = { primary_resets_at: Math.floor(Date.parse('2026-12-15T13:59:00+08:00') / 1000), primary_window_minutes: 300 };
+  const after = { primary_resets_at: Math.floor(Date.parse('2026-12-15T19:00:00+08:00') / 1000), primary_window_minutes: 300 };
+  // 请求 14:20 发出，但窗口 14:00 就已自然开始（相差 20 分钟 > 10 分钟容差）。
+  const requestAt = Date.parse('2026-12-15T14:20:00+08:00');
+  const verdict = verifyWarmupWindow(before, after, { now: requestAt, name: 'test-account' });
+  assert.equal(verdict.started, false);
+  assert.equal(verdict.reason, 'natural_reset');
+  assert.doesNotMatch(verdict.message, /从这次请求开始计时/);
+  assert.match(verdict.message, /不是本次请求时间/);
+
+  // 真正这次启动的（窗口开始紧贴 now）仍报成功。
+  const realStart = verifyWarmupWindow(
+    { primary_resets_at: nowSec - 600, primary_window_minutes: 300 },
+    { primary_resets_at: nowSec + 5 * HOUR, primary_window_minutes: 300 },
+    { now },
+  );
+  assert.equal(realStart.started, true);
+  assert.equal(realStart.reason, 'window_started');
+});
+
+test('warm-up cooldown is charged when the request is sent, even if it fails', () => {
+  const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
+  const sendIdx = server.indexOf('const result = await warmupNativeAccount(id);');
+  const chargeIdx = server.indexOf('lastMap[id] = now;');
+  assert.ok(sendIdx > 0 && chargeIdx > 0);
+  assert.ok(chargeIdx < sendIdx, 'lastMap 记账必须在发出预热请求之前，失败/at capacity 也要计入 30 分钟冷却');
+});
 
 test('a changed reset timestamp means the window really started', () => {
   const before = { primary_resets_at: nowSec - 600, primary_window_minutes: 300 };

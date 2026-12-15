@@ -46,6 +46,17 @@ export function verifyWarmupWindow(before, after, { now = Date.now(), name = '' 
       message: `${who}预热请求已发出，但 5 小时窗口没有从现在开始：重置时间仍是 ${clock(afterReset, now)}（预热前也是这个时间）。没有白白提前重置。常见原因是这个账号当时已经在计时、或这次请求没被计费；详情看预热日志，可稍后再试。`,
     };
   }
+  // 关键：重置时间变了 ≠ 这次预热启动的。5 小时窗口是自然滚动的，若恰好在预热前后
+  // 撞上自然重置，before != after 会让这里误报「预热成功」，还说「从这次请求开始计时」——
+  // 用户 14:05 发出的请求、窗口却是 14:00 开始的，就是这种假成功。
+  // 只有窗口开始时间与本次请求时间足够接近（默认 10 分钟内），才算这次真启动了窗口。
+  const graceMs = 10 * 60 * 1000;
+  if (startedAt && Math.abs(now - startedAt * 1000) > graceMs) {
+    return {
+      ...base, started: false, reason: 'natural_reset',
+      message: `${who}预热请求已发出，但这次没有启动新窗口：读回的窗口 ${clock(startedAt, now)} 就开始（不是本次请求时间），只是刚好赶上了自然重置。预热不会让重置变快，稍后会自动刷新。`,
+    };
+  }
   return {
     ...base, started: true, reason: 'window_started',
     message: `${who}预热成功：5 小时窗口 ${clock(startedAt, now)} 开始 · ${clock(afterReset, now)} 重置（从这次请求开始计时）。`,
