@@ -88,6 +88,29 @@ test('live quota replaces the stale snapshot before auto warm-up decides', () =>
   assert.equal(autoWarmupDecision({ usage: live, now, lastAt: 0, accountName: 'test-account' }).action, 'skip');
 });
 
+test('auto warmup never warms a running window when the API reports an expired or missing reset', () => {
+  // 真实事故 20:04：接口这一次读回过期 resetAt（或缺失），把 19:03 正在计时的窗口当空窗放行，
+  // 白烧额度还刷通知。历史快照 / 二次确认里只要有一个未来 resetAt，就必须跳过。
+  const expired = { primary_used_percent: 0, primary_resets_at: nowSec - 600, primary_window_minutes: 300 };
+  const missing = { primary_used_percent: 0 };
+  const knownFuture = nowSec + 4 * 3600; // 浮窗显示窗口还在计时
+
+  assert.equal(autoWarmupDecision({ usage: expired, now, lastAt: 0, accountName: 'test-account' }).action, 'run');
+  assert.equal(autoWarmupDecision({ usage: expired, now, lastAt: 0, accountName: 'test-account', lastKnownResetAt: knownFuture }).action, 'skip');
+  assert.equal(autoWarmupDecision({ usage: expired, now, lastAt: 0, accountName: 'test-account', lastKnownResetAt: knownFuture }).reason, 'auto_known_window_running');
+  assert.equal(autoWarmupDecision({ usage: missing, now, lastAt: 0, accountName: 'test-account', confirmResetAt: knownFuture }).action, 'skip');
+
+  // 真·空窗（历史窗口也已过期）仍然放行，手动预热语义不变。
+  const trulyIdle = autoWarmupDecision({ usage: expired, now, lastAt: 0, accountName: 'test-account', lastKnownResetAt: nowSec - 7200 });
+  assert.equal(trulyIdle.action, 'run');
+  assert.equal(trulyIdle.reason, 'auto_window_expired');
+
+  const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
+  assert.match(server, /lastKnownResetAt/);
+  assert.match(server, /confirmResetAt/);
+  assert.match(server, /放行前二次确认/);
+});
+
 test('warm-up feedback never claims a new window when verification says it did not start', () => {
   const notStarted = describeWarmupWindow(runningWindow, { now, name: 'test-account', started: false, reason: 'window_unchanged' });
   assert.doesNotMatch(notStarted, /从这次请求开始计时/);
@@ -272,7 +295,7 @@ test('widget, server and package versions stay aligned', () => {
   const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
   const widget = fs.readFileSync(new URL('../Quota Widget WPF.ps1', import.meta.url), 'utf8');
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '1.0.95');
-  assert.match(server, /const APP_VERSION = '1\.0\.95'/);
-  assert.match(widget, /\$script:AppVersion='1\.0\.95'/);
+  assert.equal(pkg.version, '1.0.96');
+  assert.match(server, /const APP_VERSION = '1\.0\.96'/);
+  assert.match(widget, /\$script:AppVersion='1\.0\.96'/);
 });

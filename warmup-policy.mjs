@@ -83,10 +83,27 @@ export function warmupDecision(usage, { now = Date.now(), accountName = '' } = {
  * 不是让重置变快。所以：窗口正在计时的号绝不预热（只会白烧额度），周额度用完/额度读不到也不碰；
  * 只有确实空闲、且距上次自动预热超过间隔的号才放行。返回 action: 'run' | 'skip'。
  */
-export function autoWarmupDecision({ usage, now = Date.now(), lastAt = 0, intervalMinutes = 30, accountName = '' } = {}) {
+export function autoWarmupDecision({ usage, now = Date.now(), lastAt = 0, intervalMinutes = 30, accountName = '', lastKnownResetAt = 0, confirmResetAt = 0 } = {}) {
   const base = warmupDecision(usage, { now, accountName });
   if (base.action === 'skip') {
     return { ...base, action: 'skip', reason: `auto_${base.reason}`, source: 'auto' };
+  }
+  // 最后一块漏洞（2026-12-15 晚）：window_expired / no_window 放行只看「这一次读回」的
+  // resetAt。官方接口在窗口交替时会抖动，偶尔读回已过期值或干脆不给 resetAt，把明明在计时的
+  // 号当成空窗放行（用户 20:04 收到预热、但浮窗显示 19:03 就在计时，就是这个）。
+  // 兜底：只要历史已知窗口 或 放行前二次确认 里有任何一个 resetAt 还在未来，就判定窗口在计时，跳过。
+  const nowSec = Math.floor(now / 1000);
+  const known = numberOrNull(lastKnownResetAt) || 0;
+  const confirm = numberOrNull(confirmResetAt) || 0;
+  const futureReset = [known, confirm].some(value => value > nowSec + 30);
+  if (futureReset && (base.reason === 'window_expired' || base.reason === 'no_window')) {
+    return {
+      ...base,
+      action: 'skip',
+      reason: 'auto_known_window_running',
+      source: 'auto',
+      message: `${accountName ? `【${accountName}】` : ''}最近已知的重置时间还在未来——窗口其实在计时，这次读回的过期/缺失值只是接口抖动。自动预热不碰它，避免白烧额度。`,
+    };
   }
   // 根因修复（2026-12-15）：手动预热用 window_running_idle 放行「额度满、但界面还留着旧窗口时间」
   // 的空账号，让用户点一次预热核对窗口有没有真的启动。但自动巡检读到的可能是滞后的额度快照

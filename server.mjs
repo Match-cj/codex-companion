@@ -45,7 +45,7 @@ import { protectCredential, unprotectCredential } from './credential-crypto.mjs'
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.95';
+const APP_VERSION = '1.0.96';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -2957,7 +2957,29 @@ async function checkAutoWarmup() {
         await appendWarmupLog(`自动预热跳过 ${name}：实时额度读取失败 ${humanError(error)}，本轮不靠旧快照放行`, 'WARN');
         continue;
       }
-      const decision = autoWarmupDecision(usage, { now, lastAt: lastMap[id], intervalMinutes: interval, accountName: name });
+      // 历史已知窗口：account.usage 是每 5 分钟刷新的官方快照。实时读回值可能抖动成过期/缺失，
+      // 但只要这份快照里的 resetAt 还在未来，就说明窗口在计时，绝不自动预热。
+      const lastKnownResetAt = Number(account.usage?.primary_resets_at) || 0;
+      // 放行前二次确认：对 window_expired/no_window 这两条「靠一次读回就放行」的分支，
+      // 再实时读一次；只要任一次显示窗口在未来就跳过。预热只在确认真空窗时才发。
+      let confirmResetAt = 0;
+      const baseDecision = autoWarmupDecision(usage, { now, lastAt: lastMap[id], intervalMinutes: interval, accountName: name });
+      if (baseDecision.action === 'run' && (baseDecision.reason === 'auto_window_expired' || baseDecision.reason === 'auto_no_window')) {
+        try {
+          const again = await readNativeUsage(await nativeAccountEntry(id), true);
+          if (again && !again.error) confirmResetAt = Number(again.primary_resets_at) || 0;
+          else {
+            skipped.push(`${name}（放行前二次确认读不到额度，跳过）`);
+            await appendWarmupLog(`自动预热跳过 ${name}：放行前二次确认读不到额度，不发请求`, 'WARN');
+            continue;
+          }
+        } catch (error) {
+          skipped.push(`${name}（放行前二次确认失败，跳过）`);
+          await appendWarmupLog(`自动预热跳过 ${name}：放行前二次确认失败 ${humanError(error)}，不发请求`, 'WARN');
+          continue;
+        }
+      }
+      const decision = autoWarmupDecision(usage, { now, lastAt: lastMap[id], intervalMinutes: interval, accountName: name, lastKnownResetAt, confirmResetAt });
       if (decision.action !== 'run') {
         skipped.push(`${name}（${decision.reason}）`);
         await appendWarmupLog(`自动预热跳过 ${name}：5h 已用 ${usage.primary_used_percent ?? '?'}% · 周已用 ${usage.secondary_used_percent ?? '?'}% · 重置 ${fmtWarmupClock(usage.primary_resets_at)} · 判定 ${decision.reason} · ${decision.message}`);
