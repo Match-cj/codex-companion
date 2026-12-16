@@ -19,6 +19,15 @@ test('lock detection is enabled even when caretaker -EnsureVisible is off', () =
   assert.match(tail, /type = 'session'[\s\S]*locked = \$lockedNow/, 'lock transitions must be reported to the parent');
 });
 
+test('a LogonUI in another session must not be reported as a local lock', () => {
+  const start = watcherSource.indexOf('function Test-SessionLocked');
+  const end = watcherSource.indexOf('function Get-WindowHandle', start);
+  const fn = watcherSource.slice(start, end);
+  assert.match(fn, /\(Get-Process -Id \$PID\)\.SessionId/, 'current session must come from the watcher process');
+  assert.match(fn, /Where-Object \{ \$_\.SessionId -eq \$currentSessionId \}/, 'LogonUI must be filtered to this session');
+  assert.doesNotMatch(fn, /Get-Process -Name LogonUI[^\n]*\)\s*\{\s*return \$true\s*\}/, 'global LogonUI presence is the false-positive root cause');
+});
+
 test('a lock event increments the counter that drives the instant Feishu notice', () => {
   const before = desktopRetryState();
   applyDesktopRetryEvent({ type: 'session', locked: true });

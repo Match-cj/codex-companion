@@ -101,7 +101,7 @@ test('an update badge on the ring is one click away from a restart', () => {
   assert.match(widget, /api\/update\/apply/);
   assert.match(widget, /function Update-UpdateBadge\(\$status\)/);
   // The badge must follow /api/status, not its own poller, and disappear while updating.
-  assert.match(widget, /Update-Widget\{\$script:Status=Get-Status;Update-UpdateBadge \$script:Status/);
+  assert.match(widget, /function Update-Widget\{[\s\S]{0,160}\$script:Status=Get-Status[\s\S]{0,160}Update-UpdateBadge \$script:Status/);
   assert.match(widget, /\(-not\$script:Updating\)-and/);
 });
 

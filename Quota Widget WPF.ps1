@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 Add-Type 'using System; using System.Runtime.InteropServices; public static class CompanionMouse { [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key); [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags); [DllImport("user32.dll", EntryPoint="GetWindowLongW")] public static extern int GetWindowLong(IntPtr hwnd, int index); [DllImport("user32.dll", EntryPoint="SetWindowLongW")] public static extern int SetWindowLong(IntPtr hwnd, int index, int value); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }'
-$script:Port=$Port; $script:AppVersion='1.0.98'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:WarmupJob=$null; $script:WarmupPollTimer=$null; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
+$script:Port=$Port; $script:AppVersion='1.0.99'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:WarmupJob=$null; $script:WarmupPollTimer=$null; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
 $mutexName=if($SelfTest){'Global\CodexCompanionQuotaWidget_v5_selftest'}else{'Global\CodexCompanionQuotaWidget_v5'}
 $script:Mutex=New-Object System.Threading.Mutex($false,$mutexName); if(-not $script:Mutex.WaitOne(0,$false)){exit}
 $Transparent=[Windows.Media.Brushes]::Transparent
@@ -18,9 +18,9 @@ $PlusBadgeBg=New-Object Windows.Media.SolidColorBrush([Windows.Media.Color]::Fro
 $PlusBadgeFg=New-Object Windows.Media.SolidColorBrush([Windows.Media.Color]::FromRgb(196,207,255))
 $UpdateBadgeBg=New-Object Windows.Media.SolidColorBrush([Windows.Media.Color]::FromRgb(47,107,222))
 $UpdateBadgeFg=[Windows.Media.Brushes]::White
-# 托管中角标（2026-12-14）：左上角紫色「托」字，跟右上角更新角标错开。
+# 托管中标识（2026-12-16）：不再用左上角小角标，托管时圆环中间直接显示大号紫色「托」。
+# 这个紫色同时用作详情面板里托管态的强调色。
 $CaretakerBadgeBg=New-Object Windows.Media.SolidColorBrush([Windows.Media.Color]::FromRgb(124,77,196))
-$CaretakerBadgeFg=[Windows.Media.Brushes]::White
 $FreeBadgeBg=New-Object Windows.Media.SolidColorBrush([Windows.Media.Color]::FromRgb(41,75,71))
 $FreeBadgeFg=New-Object Windows.Media.SolidColorBrush([Windows.Media.Color]::FromRgb(169,243,221))
 $ProBadgeBg=New-Object Windows.Media.SolidColorBrush([Windows.Media.Color]::FromRgb(77,57,24))
@@ -198,22 +198,20 @@ $updateBadgeHandler={param($sender,$eventArgs)$eventArgs.Handled=$true;Update-Co
 $script:UpdateBadge.Add_PreviewMouseLeftButtonDown($updateBadgeHandler)
 if($SelfTest){$script:TestUpdateHandler=$updateBadgeHandler}
 $Root.Children.Add($script:UpdateBadge)|Out-Null
-# 托管中角标：左上角紫色小方块写「托」，只在托管生效时段内显示。
-$script:CaretakerBadge=New-Object Windows.Controls.Border
-$script:CaretakerBadge.Width=15;$script:CaretakerBadge.Height=15;$script:CaretakerBadge.CornerRadius=7.5
-$script:CaretakerBadge.Background=$CaretakerBadgeBg;$script:CaretakerBadge.BorderBrush=$Disc;$script:CaretakerBadge.BorderThickness=1
-$script:CaretakerBadge.HorizontalAlignment='Left';$script:CaretakerBadge.VerticalAlignment='Top';$script:CaretakerBadge.Margin='3,3,0,0'
-$script:CaretakerBadge.Visibility='Collapsed'
-$script:CaretakerBadgeText=New-Text '托' 10 $CaretakerBadgeFg -bold
-$script:CaretakerBadgeText.HorizontalAlignment='Center';$script:CaretakerBadgeText.VerticalAlignment='Center'
-$script:CaretakerBadge.Child=$script:CaretakerBadgeText
-$script:CaretakerBadge.ToolTip='托管生效中：会自动推进任务、用尽额度时接力切号，期间可能抢鼠标/置顶 Codex。手动开=立即全天；到点自动开的才是夜间托管。'
-$Root.Children.Add($script:CaretakerBadge)|Out-Null
-function Update-CaretakerBadge($status){
- if($null-eq$script:CaretakerBadge){return}
+# 托管中标识（2026-12-16）：用户要看的是「托管生效了没有」，不是此时的额度数字。
+# 所以托管时圆环中间直接换成一个大号「托」，原来的左上角小角标彻底去掉。
+# 关闭托管后必须把字号和颜色恢复，否则数字会一直是大紫色。
+function Update-CaretakerIndicator($status){
  $active=$false
  if($null-ne$status -and $null-ne$status.config -and $status.config.PSObject.Properties['caretakerActive']){$active=[bool]$status.config.caretakerActive}
- $script:CaretakerBadge.Visibility=if($active){'Visible'}else{'Collapsed'}
+ if($active){
+  $Number.Text='托';$Number.FontSize=34;$Number.Foreground=$CaretakerBadgeBg
+  $Arc.Stroke=$CaretakerBadgeBg;$Arc.Data=$null
+  $Number.ToolTip='托管生效中：会自动推进任务、用尽额度时接力切号，期间可能抢鼠标/置顶 Codex。手动开=立即全天；到点自动开的才是夜间托管。'
+ }else{
+  $Number.FontSize=22;$Number.ToolTip=$null
+ }
+ return $active
 }
 function Set-Arc($r){if($r-le 0){$Arc.Data=$null;return};$c=36;$radius=28;$start=-90;$end=$start+(3.599*[Math]::Min(99.9,$r));$a1=$start*[Math]::PI/180;$a2=$end*[Math]::PI/180;$p1=New-Object Windows.Point -ArgumentList ($c+$radius*[Math]::Cos($a1)),($c+$radius*[Math]::Sin($a1));$p2=New-Object Windows.Point -ArgumentList ($c+$radius*[Math]::Cos($a2)),($c+$radius*[Math]::Sin($a2));$g=New-Object Windows.Media.StreamGeometry;$ctx=$g.Open();$ctx.BeginFigure($p1,$false,$false);$ctx.ArcTo($p2,(New-Object Windows.Size -ArgumentList $radius,$radius),0,(($end-$start)-gt 180),[Windows.Media.SweepDirection]::Clockwise,$true,$false);$ctx.Close();$g.Freeze();$Arc.Data=$g}
 function Restore-UpdateBadge{
@@ -236,7 +234,23 @@ function Update-UpdateBadge($status){
  }
  if($null-ne$script:VersionItem){$script:VersionItem.Header="Codex Companion v$script:AppVersion"}
 }
-function Update-Widget{$script:Status=Get-Status;Update-UpdateBadge $script:Status;Update-CaretakerBadge $script:Status;$runningCount=@(Get-RunningTasks $script:Status).Count;$tip="Codex Companion`n运行中对话：$runningCount（含自动接管）";if($null-ne$script:Status-and$null-ne$script:Status.config-and[bool]$script:Status.config.caretakerActive){$tip+="`n🟣 托管生效中（手动立即 / 夜间定时）"};if($null-ne$script:UpdateInfo-and$script:UpdateInfo.available){$tip+="`n有新版本 v$($script:UpdateInfo.latest)，点右上角 ↑ 更新"};$Window.ToolTip=$tip;$a=$script:Status.accounts|Where-Object{$_.is_active}|Select-Object -First 1;if(Test-LoginExpired $a){$Number.Text='!';$Number.Foreground=$Red;$Arc.Data=$null;return};$r=Get-Remaining $a 'primary';if($null-eq$r){$r=Get-Remaining $a 'secondary'};if($null-eq$r){$Number.Text='--';$Arc.Data=$null;return};$color=Get-Color $r;$Number.Text=[string]$r;$Number.Foreground=$color;$Arc.Stroke=$color;Set-Arc $r}
+function Update-Widget{
+ $script:Status=Get-Status
+ Update-UpdateBadge $script:Status
+ $caretakerActive=Update-CaretakerIndicator $script:Status
+ $runningCount=@(Get-RunningTasks $script:Status).Count
+ $tip="Codex Companion`n运行中对话：$runningCount（含自动接管）"
+ if($caretakerActive){$tip+="`n🟣 托管生效中（手动立即 / 夜间定时）"}
+ if($null-ne$script:UpdateInfo-and$script:UpdateInfo.available){$tip+="`n有新版本 v$($script:UpdateInfo.latest)，点右上角 ↑ 更新"}
+ $Window.ToolTip=$tip
+ # 托管时中间只显示大号「托」，不再覆盖额度数字。
+ if($caretakerActive){return}
+ $a=$script:Status.accounts|Where-Object{$_.is_active}|Select-Object -First 1
+ if(Test-LoginExpired $a){$Number.Text='!';$Number.FontSize=22;$Number.Foreground=$Red;$Arc.Data=$null;return}
+ $r=Get-Remaining $a 'primary';if($null-eq$r){$r=Get-Remaining $a 'secondary'}
+ if($null-eq$r){$Number.Text='--';$Number.FontSize=22;$Arc.Data=$null;return}
+ $color=Get-Color $r;$Number.Text=[string]$r;$Number.FontSize=22;$Number.Foreground=$color;$Arc.Stroke=$color;Set-Arc $r
+}
 function Close-Detail([switch]$Force){if($script:SwitchInProgress -and -not$Force){return};if($null-ne$script:Detail){$d=$script:Detail;$script:Detail=$null;$script:DetailClosedAt=[DateTime]::UtcNow;try{$d.Close()}catch{}}}
 # 点一下就拿最新额度：通知后台强制刷新（请求秒回），界面每 1.5 秒看一次进度。
 # 刷新完成只原地换面板里的内容，不再关闭/重开窗口：那样会闪一下、抢焦点，还会把双击切换拆成两次单击。
@@ -766,11 +780,13 @@ if($SelfTest){
  $badgeShownWithUpdate=($script:UpdateBadge.Visibility-eq'Visible')
  if($null-ne$script:TestUpdateHandler){& $script:TestUpdateHandler $script:UpdateBadge ([pscustomobject]@{Handled=$false})}
  $badgeClickInvocations=$script:UpdateButtonInvocations
- # 托管中角标（2026-12-14）：托管生效时显、关闭时隐。
- Update-CaretakerBadge ([pscustomobject]@{config=[pscustomobject]@{caretakerActive=$true}})
- $caretakerBadgeShown=($script:CaretakerBadge.Visibility-eq'Visible')
- Update-CaretakerBadge ([pscustomobject]@{config=[pscustomobject]@{caretakerActive=$false}})
- $caretakerBadgeHidden=($script:CaretakerBadge.Visibility-eq'Collapsed')
+ # 托管中（2026-12-16）：中间数字换成大号「托」；关掉后必须恢复成数字和原字号。
+ $numberBeforeCaretaker=[string]$Number.Text
+ Update-CaretakerIndicator ([pscustomobject]@{config=[pscustomobject]@{caretakerActive=$true}})
+ $caretakerCenterShown=($Number.Text-eq'托'-and$Number.FontSize-ge 30)
+ # 用真实刷新路径恢复：自检状态里没有 caretakerActive，Update-Widget 必须把数字和字号都还原。
+ Update-Widget
+ $caretakerCenterRestored=($Number.Text-eq$numberBeforeCaretaker-and$Number.FontSize-eq 22)
  Show-Detail
  $stackForTest=$script:Detail.Content.Child
  # 模拟一次"刷新完成"：只该替换窗口里的内容，窗口本身不能关闭重开（否则会抢焦点、拆散双击）。
@@ -837,7 +853,7 @@ if($SelfTest){
  $completeSrc=[string]${function:Complete-WarmupJob}
  $warmupAsyncPass=($warmupSrc-match'BeginInvoke')-and($warmupSrc-notmatch'Invoke-RestMethod\s+"http://127\.0\.0\.1:\$script:Port/api/accounts/warmup"')-and($completeSrc-match'EndInvoke')-and($completeSrc-match'IsCompleted')
  [pscustomobject]@{ScaledBoundsPass=$scaledBoundsPass;InsideEdgeClickKeepsPanel=$insideClickKeepsPanel;SingleClickKeepsPanel=$singleClickKeepsPanel;DoubleClickInvokesSwitch=$doubleClickInvokesSwitch;WarmupAsyncPass=$warmupAsyncPass;DpiScale=[Windows.PresentationSource]::FromVisual($script:Detail).CompositionTarget.TransformToDevice.M11}|ConvertTo-Json -Compress
-[pscustomobject]@{AccountsFromApi=@($script:Status.accounts).Count;CardsBuilt=@($stackForTest.Children).Count;RefreshKeptWindow=$refreshKeptWindow;RefreshKeptCards=$refreshKeptCards;LoginExpiredCards=$script:LoginExpiredCardsBuilt;SwitchableCards=$script:SwitchableCardsBuilt;SwitchGestureCards=$script:SwitchGestureCardsBuilt;SwitchButtonCards=$script:SwitchButtonCardsBuilt;SwitchButtonInvocations=$script:SwitchButtonInvocations;UpdateBadgeHidden=$badgeHiddenWithoutUpdate;UpdateBadgeShown=$badgeShownWithUpdate;UpdateBadgeClicks=$badgeClickInvocations;CaretakerBadgeShown=$caretakerBadgeShown;CaretakerBadgeHidden=$caretakerBadgeHidden;UpdateCards=$script:UpdateCardsBuilt;PanelHeight=[Math]::Round($script:Detail.Height,1);TimeModeToggle=$timeModeTogglePass;AccountOrderIds=$orderedIds;AccountOrderPass=$accountOrderPass;VisibleOrderPass=$visibleOrderPass;VisibleNames=(@($visibleNames)-join'|');WarmupAsyncPass=$warmupAsyncPass;TopmostRestored=$topmostRestored;NoFocusSteal=$noFocusSteal;RuntimeErrors=$Error.Count;Errors=@($Error|ForEach-Object{$_.InvocationInfo.PositionMessage+' :: '+$_.Exception.Message})}|ConvertTo-Json -Compress -Depth 3
+[pscustomobject]@{AccountsFromApi=@($script:Status.accounts).Count;CardsBuilt=@($stackForTest.Children).Count;RefreshKeptWindow=$refreshKeptWindow;RefreshKeptCards=$refreshKeptCards;LoginExpiredCards=$script:LoginExpiredCardsBuilt;SwitchableCards=$script:SwitchableCardsBuilt;SwitchGestureCards=$script:SwitchGestureCardsBuilt;SwitchButtonCards=$script:SwitchButtonCardsBuilt;SwitchButtonInvocations=$script:SwitchButtonInvocations;UpdateBadgeHidden=$badgeHiddenWithoutUpdate;UpdateBadgeShown=$badgeShownWithUpdate;UpdateBadgeClicks=$badgeClickInvocations;CaretakerCenterShown=$caretakerCenterShown;CaretakerCenterRestored=$caretakerCenterRestored;UpdateCards=$script:UpdateCardsBuilt;PanelHeight=[Math]::Round($script:Detail.Height,1);TimeModeToggle=$timeModeTogglePass;AccountOrderIds=$orderedIds;AccountOrderPass=$accountOrderPass;VisibleOrderPass=$visibleOrderPass;VisibleNames=(@($visibleNames)-join'|');WarmupAsyncPass=$warmupAsyncPass;TopmostRestored=$topmostRestored;NoFocusSteal=$noFocusSteal;RuntimeErrors=$Error.Count;Errors=@($Error|ForEach-Object{$_.InvocationInfo.PositionMessage+' :: '+$_.Exception.Message})}|ConvertTo-Json -Compress -Depth 3
 Close-Detail
 $Window.Close()
 try{$script:Mutex.ReleaseMutex()}catch{}

@@ -72,7 +72,13 @@ Add-Type -Namespace Companion -Name Win -MemberDefinition @'
 $ExecutionAwake = 0x80000001
 function Test-SessionLocked {
   try {
-    if (Get-Process -Name LogonUI -ErrorAction SilentlyContinue) { return $true }
+    # 只认「本会话」里的 LogonUI。2026-12-16 10:59 的假锁屏就是别的原因：
+    # 豆包另起了一个登录会话（10:58），那个会话的 LogonUI 被全局 Get-Process
+    # 看到，于是误报成当前电脑锁屏。真锁屏时 LogonUI 一定在当前用户会话里。
+    $currentSessionId = (Get-Process -Id $PID).SessionId
+    $logonHere = Get-Process -Name LogonUI -ErrorAction SilentlyContinue |
+      Where-Object { $_.SessionId -eq $currentSessionId }
+    if ($logonHere) { return $true }
   } catch { }
   return $false
 }
