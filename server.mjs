@@ -26,6 +26,7 @@ import { createFeishuInbox, inboxEntryFromEvent } from './feishu-inbox.mjs';
 import { parseFeishuPost, isRichTextMessage } from './feishu-post.mjs';
 import { saveFeishuImage } from './feishu-image-cache.mjs';
 import { stallNoticeDecision } from './stall-notice.mjs';
+import { decisionCardFromEvent, answeredCallIdsFromText, decisionCardKey, formatDecisionCardNotice, trimDecisionLedger } from './decision-notice.mjs';
 import { createNativeUsage } from './native-usage.mjs';
 import { parseResetCommand, selectResetCredit, isPendingResetValid, buildResetConfirmText, buildResetQueryText, buildResetResultText } from './reset-credit.mjs';
 import { warmupDecision, autoWarmupDecision, describeWarmupWindow } from './warmup-policy.mjs';
@@ -45,7 +46,7 @@ import { protectCredential, unprotectCredential } from './credential-crypto.mjs'
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.99';
+const APP_VERSION = '1.0.100';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -143,6 +144,8 @@ const defaultConfig = {
   autoWarmupEnabled: false,
   autoWarmupIntervalMinutes: 30,     // 两次自动预热之间至少隔多久（同一账号）
   autoWarmupLastAt: {},              // accountId -> 上次成功发出预热的时间戳
+  decisionNoticeEnabled: true,       // 桌面 Codex 决策卡提醒：卡住等人拍板时推飞书，默认开
+  decisionNoticeLedger: {},          // callId -> {at}，同一张卡只提醒一次
 };
 let config = { ...defaultConfig };
 let feishuPairingCode = randomBytes(12).toString('hex');
@@ -3471,6 +3474,40 @@ async function processCodexSessionAppend(file) {
       if ((codexSessionKinds.get(file) || 'unknown') !== 'user') continue;
       observeSessionPrompt(event, sessionThreadId(file));
       observeSessionActivity(event, codexSessionKinds.get(file) || 'unknown', sessionThreadId(file));
+      // 桌面 Codex 决策卡提醒（2026-12-16）：Codex 弹「问题+选项」等人拍板时，
+      // 会话 jsonl 里是一条 request_user_input_async function_call。旧版完全无视，
+      // 用户只能干等。这里识别并发飞书提醒；同一张卡只提醒一次，答复后从账本清掉。
+      if (config.decisionNoticeEnabled !== false && event?.type === 'response_item') {
+        const threadId = sessionThreadId(file);
+        const card = decisionCardFromEvent(event);
+        if (card) {
+          const key = decisionCardKey(card, threadId);
+          const ledger = (config.decisionNoticeLedger && typeof config.decisionNoticeLedger === 'object' && !Array.isArray(config.decisionNoticeLedger)) ? config.decisionNoticeLedger : {};
+          if (key && !ledger[key]) {
+            const cwd = sessionActivities.get(threadId)?.cwd || '';
+            const label = await taskConversationLabel(threadId, '', cwd);
+            await notify(formatDecisionCardNotice(card, label), { appName: 'Codex 决策卡', taskId: threadId, notificationType: 'task_approval' });
+            config.decisionNoticeLedger = trimDecisionLedger({ ...ledger, [key]: { at: Date.now(), threadId } });
+            saveConfig().catch(error => console.error('[decision notice save]', error.message));
+          }
+        } else if (event.payload?.type === 'message' && event.payload.role === 'user') {
+          // 用户答复：<send_user_message_question_reply> 带 call_xxx，标记已答复。
+          const text = (event.payload.content || []).map(item => item.text || '').join('');
+          const answered = answeredCallIdsFromText(text);
+          if (answered.size) {
+            const ledger = config.decisionNoticeLedger || {};
+            let changed = false;
+            for (const callId of answered) {
+              const key = `call:${callId}`;
+              if (ledger[key]) { delete ledger[key]; changed = true; }
+            }
+            if (changed) {
+              config.decisionNoticeLedger = ledger;
+              saveConfig().catch(error => console.error('[decision notice clear]', error.message));
+            }
+          }
+        }
+      }
       if (event?.type === 'event_msg' && event?.payload?.type === 'token_count') {
         const info = event.payload.info || {};
         // 只取本轮上下文水位（last_token_usage），绝不取累计消耗（total_token_usage）。

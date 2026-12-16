@@ -47,7 +47,11 @@ function monitorContext() {
     observeSessionActivity() {}, desktopTakeoverIds: () => [], finishDesktopTakeover: async () => {},
     crossReviewReady: () => false, desktopReviewPrompts: new Map(),
     announceDesktopConversation: async id => c.topics.push(id), completionNotice: async value => value,
-    notifyTurnResult: async (notice, result) => c.notices.push({ notice, result }) };
+    notifyTurnResult: async (notice, result) => c.notices.push({ notice, result }),
+    // 决策卡提醒依赖（2026-12-16）：vm 抠出来的函数没有主模块的 import，补桩即可。
+    decisionCardFromEvent: () => null, answeredCallIdsFromText: () => new Set(),
+    decisionCardKey: () => '', formatDecisionCardNotice: () => '', trimDecisionLedger: ledger => ledger || {},
+    taskConversationLabel: async id => id, notify: async () => {}, saveConfig: async () => {} };
   vm.createContext(c);
   for (const [from, to] of [
     ['function sessionThreadId(', '// Codex may rewrite'],
