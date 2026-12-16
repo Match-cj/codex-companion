@@ -15,7 +15,7 @@ import { isQuotaExhaustedText, quotaLeft, quotaLeftText, pickQuotaSwitchTarget, 
 import { buildQuotaFacts } from './quota-facts.mjs';
 import { notificationRules, notificationEnabled, notificationType, resetReminderLeads, validateNotificationSettings, nextResetReminder, nextWasteReminder, parseExpirySeconds, planExpirySuffix, planExpiryStale, quietHoursMutes, inQuietHours, migrateQuietHours, QUIET_HOURS_DEFAULT_VERSION } from './notification-settings.mjs';
 import { migrateAutoRedeem, autoRedeemDecision } from './autoredeem.mjs';
-import { ADVANCE_PROMPT, migrateCaretaker, reservedWeeklyPercent, quotaCaretakerDecision, advanceDecision, parseDecisionNotes, decisionRecord, ensureCaretakerStats, accumulateQuotaUsage, bumpCaretakerStat, formatCaretakerSummary, syncRetryCount, inCaretakerWindow, caretakerActive, caretakerAutoScheduleShouldEnable, caretakerAutoScheduleShouldDisable, caretakerDayKey } from './caretaker.mjs';
+import { ADVANCE_PROMPT, migrateCaretaker, reservedWeeklyPercent, quotaCaretakerDecision, advanceDecision, parseDecisionNotes, decisionRecord, ensureCaretakerStats, accumulateQuotaUsage, bumpCaretakerStat, bumpCaretakerCompleted, formatCaretakerSummary, syncRetryCount, inCaretakerWindow, caretakerActive, caretakerAutoScheduleShouldEnable, caretakerAutoScheduleShouldDisable, caretakerDayKey } from './caretaker.mjs';
 import { recoverReplyTarget } from './feishu-reply-recovery.mjs';
 import { desktopRetryState, desktopRetryEnabled, desktopTakeoverAllowed, syncDesktopRetryWatcher, startDesktopRetryWatcher, stopDesktopRetryWatcher, setDesktopRetryNotifier } from './desktop-retry.mjs';
 import { validateWebhooks, activeWebhookTargets, sendWebhooks, kindLabel as webhookKindLabel, friendlyWebhookReason } from './webhook-notify.mjs';
@@ -45,7 +45,7 @@ import { protectCredential, unprotectCredential } from './credential-crypto.mjs'
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.97';
+const APP_VERSION = '1.0.98';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -116,8 +116,9 @@ const defaultConfig = {
   codexDesktopTakeoverThreadIds: [],
   updateMode: DEFAULT_UPDATE_MODE,
   // 交叉验收：第二个独立模型在开工前写理解、完工后按证据验收。
-  // 只有检测到 DEEPSEEK_API_KEY 才会真正运行，同事没 key 时零影响。
-  crossReviewEnabled: true,
+  // 2026-12-16 用户要求关掉：每次只报「证据缺口较多…你不用管」，对工作没有帮助。
+  // 报告仍写到 cross-reviews/ 存档；默认关，不再推送，也不再调用第二个模型。
+  crossReviewEnabled: false,
   crossReviewAutoRework: false, // 已停用：核对只做客观记录，不把结论发回执行的人照做
   crossReviewModel: 'deepseek-chat',
   // 托管（手动立即）/ 夜间托管（到点自动）：任务真正完成后自动发推进话术 + 额度用尽自动接力切号。
@@ -845,7 +846,9 @@ async function notifyTurnResult(text, { taskId, turnId, finalText, imagePaths = 
   // 托管：任务真正完成（完成通知已发出）后，自动发下一句推进话术。
   // 只有 resultType==='completed' 才推进；排队/重连/429 根本走不到这里，天然满足「那时不动」。
   if (resultType === 'task_completed' && typeof caretakerOnTaskComplete === 'function') {
-    if (typeof bumpCaretaker === 'function') bumpCaretaker('completed');
+    // 完成任务按对话去重：同一对话一轮里的多次「完成」只算一个任务。
+    // 旧版每回合 +1，3 个对话报成 7 个任务，早上报告对不上用户实际做的事。
+    if (typeof bumpCaretaker === 'function') bumpCaretaker('completed', canonicalCodexThreadId(taskId));
     caretakerOnTaskComplete({ taskId, cwd, finalText }).catch(error => console.error('[caretaker completion]', error.message));
   }
   const notice = await notify(`${text}\n\n${quota}`, { appName: 'Codex 任务', taskId, notificationType:resultType });
@@ -3031,10 +3034,14 @@ async function checkAutoWarmup() {
 }
 
 // 本次托管统计：先按托管日重置，再改计数；每次都落盘，重启/早上都读得到。
-function bumpCaretaker(field) {
+function bumpCaretaker(field, threadId = '') {
   const ensured = ensureCaretakerStats(config.caretakerStats);
   if (ensured.changed) config.caretakerStats = ensured.stats;
-  config.caretakerStats = bumpCaretakerStat(config.caretakerStats, field);
+  const next = field === 'completed'
+    ? bumpCaretakerCompleted(config.caretakerStats, threadId)
+    : bumpCaretakerStat(config.caretakerStats, field);
+  if (next === config.caretakerStats) return; // 同一对话重复完成，不写盘
+  config.caretakerStats = next;
   saveConfig().catch(error => console.error('[caretaker stats save]', error.message));
 }
 

@@ -8,7 +8,7 @@ import {
   usableQuota, primaryExhausted, quotaCaretakerDecision,
   hasSubstantiveOutput, advanceDecision, parseDecisionNotes, decisionRecord,
   caretakerDayKey, freshCaretakerStats, ensureCaretakerStats, accumulateQuotaUsage,
-  bumpCaretakerStat, formatCaretakerSummary, syncRetryCount,
+  bumpCaretakerStat, bumpCaretakerCompleted, formatCaretakerSummary, syncRetryCount,
 } from '../caretaker.mjs';
 
 const at = (weekday, hour = 12) => {
@@ -283,6 +283,26 @@ test('bumpCaretakerStat 及 syncRetryCount：只认允许的字段，重试算�
   assert.equal(syncRetryCount(withBase, 9).retries, 4);
   // hits 倒退（进程重启）不为负
   assert.equal(syncRetryCount(withBase, 3).retries, 0);
+});
+
+test('bumpCaretakerCompleted：同一对话多次完成只算一个任务，跨对话才累加', () => {
+  const now = Date.UTC(2026, 2, 2, 15, 0);
+  let stats = freshCaretakerStats(now);
+  const a = '01a27902-d5e5-7333-bf15-ee44d65c8bc1';
+  const b = '01a22f3c-c7b3-7f62-82a9-5dd57f815c72';
+  const c = '01a250fa-19e2-7160-811d-b0f833c212c8';
+  stats = bumpCaretakerCompleted(stats, a, now);
+  stats = bumpCaretakerCompleted(stats, a, now); // 同一对话重复完成
+  stats = bumpCaretakerCompleted(stats, b, now);
+  stats = bumpCaretakerCompleted(stats, a, now);
+  stats = bumpCaretakerCompleted(stats, b, now);
+  stats = bumpCaretakerCompleted(stats, c, now);
+  stats = bumpCaretakerCompleted(stats, '', now); // 空 id 不计数
+  assert.equal(stats.completed, 3); // 3 个对话 = 3 个任务，不是 7 次完成回合
+  assert.deepEqual(stats.countedThreads, [a, b, c]);
+  // 旧配置没有 countedThreads：兼容，仍按新规则计数
+  const legacy = { dayKey: stats.dayKey, startedAt: now, completed: 2 };
+  assert.equal(bumpCaretakerCompleted(legacy, a, now).completed, 3);
 });
 
 test('formatCaretakerSummary 输出完成数与额度的人话', () => {

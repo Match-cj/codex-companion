@@ -201,7 +201,8 @@ export function freshCaretakerStats(now = Date.now()) {
   return {
     dayKey: caretakerDayKey(now),
     startedAt: now,
-    completed: 0,   // 本托管日「任务真正完成」的次数
+    completed: 0,   // 本托管日「任务真正完成」的次数（按对话去重）
+    countedThreads: [], // 本托管日已计入 completed 的对话 ID，避免一轮对话多次完成被重复计数
     advances: 0,    // 自动发出的推进话术数
     switches: 0,    // 自动切号数
     redeems: 0,     // 自动用掉的重置卡数
@@ -277,6 +278,24 @@ export function bumpCaretakerStat(stats, field, now = Date.now()) {
   const base = stats && typeof stats === 'object' ? stats : freshCaretakerStats(now);
   if (!['completed', 'advances', 'switches', 'redeems', 'retries'].includes(field)) return base;
   return { ...base, [field]: (Number(base[field]) || 0) + 1 };
+}
+
+// 「完成任务」按对话去重：同一个 Codex 对话一轮里可能连续完成多次（理解、改稿、确认），
+// 但用户眼里的「一个任务」是这一整段对话。旧版把每次完成回合都 +1，一夜 3 个对话
+// 报成 7 个任务。这里用 canonical thread id 去重，并把已计数的 id 存进 stats，
+// 服务重启/早上读报表都不会丢。空 id 不计数，避免无法去重时虚报。
+export function bumpCaretakerCompleted(stats, threadId = '', now = Date.now()) {
+  const ensured = ensureCaretakerStats(stats, now);
+  const base = ensured.stats;
+  const id = String(threadId || '').trim();
+  if (!id) return base;
+  const seen = Array.isArray(base.countedThreads) ? base.countedThreads : [];
+  if (seen.includes(id)) return base;
+  return {
+    ...base,
+    completed: (Number(base.completed) || 0) + 1,
+    countedThreads: [...seen, id].slice(-200),
+  };
 }
 
 // 网页早上报告里那句人话总结。
