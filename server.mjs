@@ -26,6 +26,7 @@ import { createFeishuInbox, inboxEntryFromEvent } from './feishu-inbox.mjs';
 import { parseFeishuPost, isRichTextMessage } from './feishu-post.mjs';
 import { saveFeishuImage } from './feishu-image-cache.mjs';
 import { stallNoticeDecision } from './stall-notice.mjs';
+import { parseCaretakerCommand, formatCaretakerCommandReply } from './caretaker-command.mjs';
 import { decisionCardFromEvent, answeredCallIdsFromText, decisionCardKey, formatDecisionCardNotice, trimDecisionLedger } from './decision-notice.mjs';
 import { createNativeUsage } from './native-usage.mjs';
 import { parseResetCommand, selectResetCredit, isPendingResetValid, buildResetConfirmText, buildResetQueryText, buildResetResultText } from './reset-credit.mjs';
@@ -46,7 +47,7 @@ import { protectCredential, unprotectCredential } from './credential-crypto.mjs'
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.100';
+const APP_VERSION = '1.0.101';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -1020,7 +1021,7 @@ function feishuRunningCount() {
 function feishuMenuText() {
   const takeover = desktopTakeoverAllowed(config) ? '开启' : '关闭';
   const retry = desktopRetryState();
-  return `Codex Tools 手机菜单\n\n自动重试：${retry.enabled ? '开启' : '关闭'}${retry.enabled ? `（已点击 ${retry.hits} 次）` : ''}\n自动接管：${takeover}\n额度用尽自动换号：${config.autoSwitchAccountOnQuotaExhausted === true ? '开启' : '关闭（会先问你）'}\n运行中对话：${feishuRunningCount()} 个\n\n可直接回复下面的命令：\n· 自动重试 开启\n· 自动重试 关闭\n· 自动接管 开启\n· 自动接管 关闭\n· 切换（额度用尽时换到有额度的账号并继续）\n· 切换 账号名\n· 自动切换 开启\n· 自动切换 关闭\n· 账号（看每个账号还剩多少）\n· 状态\n· 自动重试（查状态）\n· 交接提示词\n· 刷新额度\n· 重置次数（看每个号还有几次）\n· 用重置（用掉一次，会先让你确认）\n· 绑定最近对话\n· 新话题\n\n说明：自动重试只是按下桌面端自己的重试按钮，不改对话、不换模型；它开启时自动接管不再转入后台。`;
+  return `Codex Tools 手机菜单\n\n托管：${caretakerActive(config) ? '开启中' : '关闭'}\n自动重试：${retry.enabled ? '开启' : '关闭'}${retry.enabled ? `（已点击 ${retry.hits} 次）` : ''}\n自动接管：${takeover}\n额度用尽自动换号：${config.autoSwitchAccountOnQuotaExhausted === true ? '开启' : '关闭（会先问你）'}\n运行中对话：${feishuRunningCount()} 个\n\n可直接回复下面的命令：\n· 托管 / 开始托管（进入托管，全天生效）\n· 退出托管 / 取消托管 / 不要托管（退出）\n· 自动重试 开启\n· 自动重试 关闭\n· 自动接管 开启\n· 自动接管 关闭\n· 切换（额度用尽时换到有额度的账号并继续）\n· 切换 账号名\n· 自动切换 开启\n· 自动切换 关闭\n· 账号（看每个账号还剩多少）\n· 状态\n· 自动重试（查状态）\n· 交接提示词\n· 刷新额度\n· 重置次数（看每个号还有几次）\n· 用重置（用掉一次，会先让你确认）\n· 绑定最近对话\n· 新话题\n\n说明：自动重试只是按下桌面端自己的重试按钮，不改对话、不换模型；它开启时自动接管不再转入后台。`;
 }
 
 function desktopRetryStatusText() {
@@ -1130,6 +1131,31 @@ async function handleFeishuControlCommand(text, message, senderId = '') {
       if (await handleQuotaSwitchCommand(parsedSwitch, message)) return true;
     }
   }
+  // 手机托管开关（2026-12-17）：发「开始托管 / 托管 / 退出托管 / 不要托管」等短句即可切换。
+  const caretakerCommand = parseCaretakerCommand(command);
+  if (caretakerCommand) {
+    const wasActive = caretakerActive(config);
+    if (caretakerCommand.action === 'enable' && !wasActive) {
+      config.caretakerEnabled = true;
+      caretakerAutoOpened = false; // 手机手动开＝普通托管，不是定时夜间托管
+      await saveConfig();
+      // 立刻拉一次最新额度并跑一次接力判断：当前号已见底就直接切到可用号，不用等 15 秒巡检。
+      refreshAccounts().catch(error => console.warn('[caretaker phone refresh]', error.message))
+        .finally(() => checkCaretakerQuota().catch(error => console.error('[caretaker phone quota]', error.message)));
+    } else if (caretakerCommand.action === 'disable' && wasActive) {
+      config.caretakerEnabled = false;
+      caretakerAutoOpened = false;
+      await saveConfig();
+    }
+    const activeAccount = accounts.find(account => account.is_active);
+    const reply = formatCaretakerCommandReply(caretakerCommand.action, {
+      active: caretakerActive(config),
+      accountName: accountDisplayName(activeAccount),
+      quotaText: activeAccount ? quotaLeftText(activeAccount) : '',
+    });
+    await sendFeishuAppText(reply, { replyTo: message.message_id });
+    return true;
+  }
   if (/^(菜单|menu|设置|帮助|help)$/i.test(command)) {
     await sendFeishuAppText(feishuMenuText(), { replyTo: message.message_id });
     return true;
@@ -1171,7 +1197,7 @@ async function handleFeishuControlCommand(text, message, senderId = '') {
     return true;
   }
   if (/^(状态|status)$/i.test(command)) {
-    await sendFeishuAppText(`Codex Tools 当前状态\n\n${desktopRetryStatusText()}\n自动接管：${desktopTakeoverAllowed(config) ? '开启' : '关闭'}\n运行中对话：${feishuRunningCount()} 个\n当前账号：${accounts.find(account => account.is_active)?.display_name || accounts.find(account => account.is_active)?.name || '未识别'}\n\n${feishuMenuText()}`, { replyTo: message.message_id });
+    await sendFeishuAppText(`Codex Tools 当前状态\n\n托管：${caretakerActive(config) ? '开启中（全天生效）' : '关闭'}\n${desktopRetryStatusText()}\n自动接管：${desktopTakeoverAllowed(config) ? '开启' : '关闭'}\n运行中对话：${feishuRunningCount()} 个\n当前账号：${accounts.find(account => account.is_active)?.display_name || accounts.find(account => account.is_active)?.name || '未识别'}\n\n${feishuMenuText()}`, { replyTo: message.message_id });
     return true;
   }
   if (/^(交接提示词|交接摘要|收尾提示词|收尾)$/i.test(command)) {
@@ -2850,7 +2876,7 @@ function notifyCaretakerStateChange() {
     const label = scheduled ? '夜间托管（定时）' : '托管';
     lastCaretakerLabel = label;
     const window = scheduled ? `${config.caretakerStart || '22:00'}–${config.caretakerEnd || '08:00'}（北京时间）` : '全天（手动开启，立即生效）';
-    notify(`🟣 已进入${label}（${window}）\n这段时间完成任务后会自动推进下一句、额度见底自动接力切号；需要拿主意的我会自己挑推荐方案，记进早上报告，不叫醒你。浮窗左上角会出现紫色「托」标。`, { appName: label, notificationType: 'caretaker_start' }).catch(error => console.error('[caretaker enter notice]', error.message));
+    notify(`🟣 已进入${label}（${window}）\n这段时间完成任务后会自动推进下一句、额度见底自动接力切号；需要拿主意的我会自己挑推荐方案，记进早上报告，不叫醒你。浮窗圆环中间会显示一个大号紫色「托」字。`, { appName: label, notificationType: 'caretaker_start' }).catch(error => console.error('[caretaker enter notice]', error.message));
   } else {
     notify(`⚪ 已退出${lastCaretakerLabel}\n现在不会自动推进、不会切号，也不会动你桌面上的 Codex。`, { appName: lastCaretakerLabel, notificationType: 'caretaker_stop' }).catch(error => console.error('[caretaker exit notice]', error.message));
   }

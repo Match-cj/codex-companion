@@ -13,6 +13,20 @@ test('Feishu phone menu can toggle desktop auto takeover and show status', () =>
   assert.match(server, /绑定最近对话/);
 });
 
+test('Feishu phone can turn caretaker on/off and immediately re-check quota relay', () => {
+  assert.match(server, /parseCaretakerCommand\(command\)/);
+  assert.match(server, /formatCaretakerCommandReply/);
+  // 手机开启托管后立刻拉额度 + 跑一次接力，不用等 15 秒巡检
+  const handler = server.slice(server.indexOf('const caretakerCommand = parseCaretakerCommand'), server.indexOf("if (/^(菜单|menu|设置|帮助|help)$/i.test(command))"));
+  assert.match(handler, /config\.caretakerEnabled = true/);
+  assert.match(handler, /config\.caretakerEnabled = false/);
+  assert.match(handler, /checkCaretakerQuota\(\)/);
+  assert.match(handler, /refreshAccounts\(\)/);
+  assert.match(handler, /caretakerAutoOpened = false/);
+  // 菜单与状态都能看到托管开关
+  assert.match(server, /托管：\$\{caretakerActive\(config\)/);
+});
+
 test('not-found reply keeps original mapping and does not claim confirmed deletion', () => {
   assert.match(server, /thread\\s\+not\\s\+found/);
   const handler=server.slice(server.indexOf("    console.error('[feishu reply]'"),server.indexOf('function isActiveWriterError('));
