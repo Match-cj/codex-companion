@@ -28,6 +28,7 @@ import { saveFeishuImage } from './feishu-image-cache.mjs';
 import { stallNoticeDecision } from './stall-notice.mjs';
 import { parseCaretakerCommand, formatCaretakerCommandReply } from './caretaker-command.mjs';
 import { decisionCardFromEvent, answeredCallIdsFromText, decisionCardKey, formatDecisionCardNotice, trimDecisionLedger } from './decision-notice.mjs';
+import { caretakerNoticeIsLive, statsCounters, sessionStatsDelta, formatCaretakerSessionReport } from './caretaker-report.mjs';
 import { createNativeUsage } from './native-usage.mjs';
 import { parseResetCommand, selectResetCredit, isPendingResetValid, buildResetConfirmText, buildResetQueryText, buildResetResultText } from './reset-credit.mjs';
 import { warmupDecision, autoWarmupDecision, describeWarmupWindow } from './warmup-policy.mjs';
@@ -47,7 +48,7 @@ import { protectCredential, unprotectCredential } from './credential-crypto.mjs'
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.101';
+const APP_VERSION = '1.0.102';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -139,7 +140,11 @@ const defaultConfig = {
   caretakerIdleRounds: {},           // threadId -> 连续空转轮数（落盘，重启不丢）
   caretakerDecisions: [],            // 晨间报告：需拍板 / 需人工的决策记录
   caretakerStats: null,              // 本次托管统计：完成数/切号/额度消耗（按托管日重置）
-  caretakerMorningReportDay: '',     // 晨间报告去重：已发过报告的托管日 key
+  caretakerMorningReportDay: '',     // 旧晨报去重字段，保留兼容；报告已改为退出托管时发
+  // 托管静音（2026-12-17）：托管中除决策卡/锁屏外不推飞书，暂存到退出时一次性汇总。
+  caretakerDeferredNotices: [],      // [{at,appName,body,notificationType}] 本次托管攒下的通知
+  caretakerSessionStart: null,       // 进入托管时的统计快照（statsCounters），用于算本次增量
+  caretakerReportSentFor: '',        // 已发报告的托管开始时间，避免重复发
   // 自动预热（2026-12-15）：默认关。只对「窗口确实空闲」的号发一次最小请求，
   // 让多号用户提前把窗口开起来，不用等到用的时候再切号等 5 小时。不会让重置变快。
   autoWarmupEnabled: false,
@@ -2525,14 +2530,27 @@ async function notify(text, opts = {}) {
     saveConfig().catch(()=>{});
     return {ok:false,reason:'type-disabled'};
   }
-  // 免打扰时段：次要通知不推送，但仍记进历史，早上能在网页看到后台做了什么。
+  const notificationEmoji={quota_early:'🎉',quota_reset_soon:'⏰',quota_exhausted:'🚫',quota_expiry:'⌛',plan_expiry:'💳',quota_waste:'💰',network_down:'🌐',context_pressure:'📊',takeover_start:'🤖',task_retry:'🔁',task_approval:'🙋',task_stalled:'🐌',service_exit:'🛑',task_failed:'❌',task_completed:'✅',task_started:'▶️',windows:'🪟'};
+  if(type&&notificationEmoji[type]) text=`${notificationEmoji[type]} ${text}`;
+  // 托管静音（2026-12-17）：托管生效时，除决策卡/锁屏外一律不推飞书，攒进暂存，
+  // 退出托管时在「本次托管报告」里一次性列出。放在免打扰之前——夜间托管正好落在
+  // 免打扰时段，若让免打扰先拦，暂存会是空的，报告就没内容了。
+  if(caretakerActive(config) && !caretakerNoticeIsLive({type,explicit:opts.notificationType})) {
+    const at=Date.now();
+    const entry={at,appName:normalizeAppName(opts.appName),body:trim(text,3800),notificationType:type||String(opts.notificationType||'')};
+    if(!Array.isArray(config.caretakerDeferredNotices))config.caretakerDeferredNotices=[];
+    config.caretakerDeferredNotices.push(entry);
+    if(config.caretakerDeferredNotices.length>300)config.caretakerDeferredNotices=config.caretakerDeferredNotices.slice(-300);
+    pushHistory({...entry,sent:false,reason:'caretaker-deferred'});
+    saveConfig().catch(()=>{});
+    return {ok:false,reason:'caretaker-deferred'};
+  }
+  // 免打扰时段：次要通知不推送，但仍记进历史，网页能看到后台做了什么。
   if(quietHoursMutes(config,type)) {
     pushHistory({at:Date.now(),appName:normalizeAppName(opts.appName),body:trim(text,3800),sent:false,reason:'quiet-hours',notificationType:type});
     saveConfig().catch(()=>{});
     return {ok:false,reason:'quiet-hours'};
   }
-  const notificationEmoji={quota_early:'🎉',quota_reset_soon:'⏰',quota_exhausted:'🚫',quota_expiry:'⌛',plan_expiry:'💳',quota_waste:'💰',network_down:'🌐',context_pressure:'📊',takeover_start:'🤖',task_retry:'🔁',task_approval:'🙋',task_stalled:'🐌',service_exit:'🛑',task_failed:'❌',task_completed:'✅',task_started:'▶️',windows:'🪟'};
-  if(type&&notificationEmoji[type]) text=`${notificationEmoji[type]} ${text}`;
   const appName = normalizeAppName(opts.appName);
   const extraTargets = Array.isArray(config.webhooks) ? config.webhooks.filter(item => item && item.enabled !== false && item.url) : [];
   const hasFeishu = !!(config.feishuWebhookUrl || (feishuClient && config.feishuBoundChatId));
@@ -2871,15 +2889,46 @@ function notifyCaretakerStateChange() {
   if (nowActive === lastCaretakerActive) return;
   lastCaretakerActive = nowActive;
   if (nowActive) {
+    // 进入托管：拍一份统计快照，本次报告只算这一段的增量；清空上一轮的暂存。
+    config.caretakerSessionStart = statsCounters(config.caretakerStats);
+    config.caretakerDeferredNotices = [];
+    config.caretakerReportSentFor = '';
+    saveConfig().catch(error => console.error('[caretaker session start save]', error.message));
     // 只有「到点自动开」进的才算夜间托管；手动开的一律叫托管。
     const scheduled = caretakerAutoOpened === true && inCaretakerWindow(config);
     const label = scheduled ? '夜间托管（定时）' : '托管';
     lastCaretakerLabel = label;
     const window = scheduled ? `${config.caretakerStart || '22:00'}–${config.caretakerEnd || '08:00'}（北京时间）` : '全天（手动开启，立即生效）';
-    notify(`🟣 已进入${label}（${window}）\n这段时间完成任务后会自动推进下一句、额度见底自动接力切号；需要拿主意的我会自己挑推荐方案，记进早上报告，不叫醒你。浮窗圆环中间会显示一个大号紫色「托」字。`, { appName: label, notificationType: 'caretaker_start' }).catch(error => console.error('[caretaker enter notice]', error.message));
+    notify(`🟣 已进入${label}（${window}）\n这段时间完成任务后会自动推进下一句、额度见底自动接力切号；需要拿主意的决策卡和锁屏我会立刻提醒你，其余通知先攒着，退出托管时一次性汇报，不打扰你。浮窗圆环中间会显示一个大号紫色「托」字。`, { appName: label, notificationType: 'caretaker_start' }).catch(error => console.error('[caretaker enter notice]', error.message));
   } else {
     notify(`⚪ 已退出${lastCaretakerLabel}\n现在不会自动推进、不会切号，也不会动你桌面上的 Codex。`, { appName: lastCaretakerLabel, notificationType: 'caretaker_stop' }).catch(error => console.error('[caretaker exit notice]', error.message));
+    sendCaretakerSessionReport();
   }
+}
+
+// 退出托管时发一次「本次托管报告」：统计增量 + 期间暂存的通知 + 自己拍板的决策。
+// 用 caretakerReportSentFor 去重（报告本身是 live 类型，不会被托管静音吞掉）。
+function sendCaretakerSessionReport() {
+  const stats = config.caretakerStats;
+  if (!stats || !stats.startedAt) return; // 没有托管数据就不发
+  const sessionStart = config.caretakerSessionStart;
+  const token = String(sessionStart?.at || stats.startedAt || '');
+  if (config.caretakerReportSentFor === token) return; // 这一段已发过
+  config.caretakerReportSentFor = token;
+  const delta = sessionStatsDelta(sessionStart, stats);
+  const deferred = (Array.isArray(config.caretakerDeferredNotices) ? config.caretakerDeferredNotices : [])
+    .slice().sort((a, b) => a.at - b.at)
+    .map(n => ({ time: new Date(n.at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }), appName: n.appName, body: n.body }));
+  const dayKey = stats.dayKey || '';
+  const decisions = Array.isArray(config.caretakerDecisions)
+    ? config.caretakerDecisions.filter(d => d && (!dayKey || dayKey === caretakerDayKey(d.at || 0))).slice(0, 10)
+    : [];
+  const startedAt = new Date(sessionStart?.at || stats.startedAt).toLocaleString('zh-CN', { hour12: false });
+  const endedAt = new Date().toLocaleString('zh-CN', { hour12: false });
+  const text = formatCaretakerSessionReport({ delta, startedAt, endedAt, deferred, decisions, session: desktopRetryState() });
+  config.caretakerDeferredNotices = [];
+  saveConfig().catch(error => console.error('[caretaker report save]', error.message));
+  notify(text, { appName: lastCaretakerLabel, notificationType: 'caretaker_report' }).catch(error => console.error('[caretaker session report]', error.message));
 }
 
 // 锁屏即时通知（2026-12-15）：watcher 检测到锁屏只记进状态，之前没人发消息。
@@ -2916,33 +2965,13 @@ function runCaretakerAutoSchedule() {
   }
 }
 
-// 晨间报告（2026-12-15）：北京时间 08:00 后首次巡检，把昨晚托管的一天统计
-// 发到飞书。用 caretakerMorningReportDay 去重，同一托管日只发一次；没有托管
-// 数据就不发，免得每天早上骚扰。
+// 早间报告已废弃（2026-12-17）：用户要求改成每次退出托管就发一次「本次托管报告」，
+// 见 sendCaretakerSessionReport()。保留字段 caretakerMorningReportDay 仅为兼容旧配置。
 function shanghaiNowParts(nowMs = Date.now()) {
   const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(new Date(nowMs));
   const hour = Number(parts.find(p => p.type === 'hour')?.value || 0) % 24;
   const minute = Number(parts.find(p => p.type === 'minute')?.value || 0);
   return { hour, minute };
-}
-function maybeSendMorningReport() {
-  const { hour } = shanghaiNowParts();
-  if (hour < 8 || hour >= 12) return; // 早上 8–12 点之间发，错过就那天不补，避免中午/晚上乱发
-  const stats = config.caretakerStats;
-  if (!stats || !stats.startedAt) return; // 昨晚没托管，不发
-  const dayKey = stats.dayKey || '';
-  if (!dayKey || config.caretakerMorningReportDay === dayKey) return; // 这天已发过
-  config.caretakerMorningReportDay = dayKey;
-  saveConfig().catch(error => console.error('[caretaker morning report save]', error.message));
-  const decisions = Array.isArray(config.caretakerDecisions) ? config.caretakerDecisions.filter(d => d && dayKey === caretakerDayKey(d.at || 0)).slice(0, 10) : [];
-  let text = `🌅 早上好，昨晚的托管报告来啦\n${formatCaretakerSummary(stats, Date.now(), desktopRetryState())}`;
-  if (decisions.length) {
-    text += `\n\n🤔 我自己拍板的事（${decisions.length} 件，你过目）：`;
-    for (const d of decisions) {
-      text += `\n• ${d.summary || d.kind || '一项决策'}${d.recommendation ? `\n  我采用：${d.recommendation}` : ''}`;
-    }
-  }
-  notify(text, { appName: '托管', notificationType: 'caretaker_morning_report' }).catch(error => console.error('[caretaker morning report]', error.message));
 }
 
 // 自动预热（2026-12-15）：多号用户想提前把空闲号的 5 小时窗口开起来，免得临时切号还要等。
@@ -3052,10 +3081,8 @@ async function checkAutoWarmup() {
     // 没有真正发出预热就完全静默：跳过原因已逐条写进 warmup.log，可随时查，
     // 但不再每 30 分钟推一条「没预热」通知刷屏。只有真发出请求时才通知。
     if (!done.length) return;
-    let text = `🔥 自动预热检查完成（间隔 ${interval} 分钟）\n`;
-    text += `已发出 ${done.length} 个：\n${done.map(line => `• ${line}`).join('\n')}`;
-    if (skipped.length) text += `\n\n跳过 ${skipped.length} 个：${skipped.slice(0, 6).join('、')}${skipped.length > 6 ? '…' : ''}`;
-    text += '\n\n预热跑在独立临时进程里，没有关你正在用的 Codex；预热也不会让额度重置得更快。';
+    // 2026-12-17 用户要求精简：只报哪个账号发了预热 + 窗口起止，不再解释原理/列跳过项。
+    let text = `🔥 自动预热 ${done.length} 个：\n${done.map(line => `• ${line}`).join('\n')}`;
     notify(text, { appName: '自动预热', notificationType: 'auto_warmup' }).catch(error => console.error('[auto warmup notice]', error.message));
   } finally {
     autoWarmupInFlight = false;
@@ -5148,10 +5175,9 @@ async function main() {
     notifyCaretakerStateChange();
     // 到点自动开/关（勾选后才动；手动开的不会按时段关掉）。
     runCaretakerAutoSchedule();
-    // 锁屏即时通知（检测到了立刻发，不等早报）。
+    // 锁屏即时通知（检测到了立刻发，不等报告）。
     notifyLockChange();
-    // 早上 8–12 点发一次昨晚托管报告（同一托管日只发一次）。
-    maybeSendMorningReport();
+    // 托管报告已改为退出托管时发一次（见 sendCaretakerSessionReport），不再定时发早报。
   }, 15000);
   process.on('SIGINT', () => { stopDesktopRetryWatcher(); codex.close(); try { codexSessionWatcher?.close(); } catch {} try { feishuWsClient?.close({ force: true }); } catch {} try { notificationDb?.close(); } catch {} server.close(); process.exit(0); });
 }

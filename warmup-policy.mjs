@@ -152,5 +152,6 @@ export function describeWarmupWindow(usage, { now = Date.now(), name = '', start
       : reason === 'usage_stale' ? '读回来的还是旧额度' : '这次请求没有启动新窗口';
     return `${who}已发出请求，但窗口没有从这次开始（${why}）。\n当前 5 小时窗口 ${clock(startedAt, now)} 开始 · ${clock(resetAt, now)} 重置，重置时间没变；预热也不会让它提前。`;
   }
-  return `${who}已发送最小请求。\n5 小时窗口 ${clock(startedAt, now)} 开始 · ${clock(resetAt, now)} 重置（从这次请求开始计时，不会因预热提前）。`;
+  // 2026-12-17 用户要求精简：只报账号 + 窗口起止，删掉「从这次请求开始计时…」解释。
+  return `${who}5 小时窗口 ${clock(startedAt, now)} 开始 · ${clock(resetAt, now)} 重置。`;
 }

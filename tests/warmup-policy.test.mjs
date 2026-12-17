@@ -67,7 +67,8 @@ test('window start and feedback use the real reset timestamp', () => {
   const message = describeWarmupWindow(runningWindow, { now, name: '设计二组' });
   assert.match(message, /设计二组/);
   assert.match(message, /5 小时窗口 .* 开始 · .* 重置/);
-  assert.match(message, /不会因预热提前/);
+  // 2026-12-17 精简：不再附「不会因预热提前」等解释性文字。
+  assert.doesNotMatch(message, /不会因预热提前|从这次请求开始计时/);
   assert.match(describeWarmupWindow({}, { now }), /窗口时间还没读回来/);
 });
 
@@ -118,7 +119,8 @@ test('warm-up feedback never claims a new window when verification says it did n
   assert.match(notStarted, /本来就在计时/);
   assert.match(notStarted, /重置时间没变/);
   const started = describeWarmupWindow(runningWindow, { now, name: 'test-account', started: true, reason: 'window_started' });
-  assert.match(started, /从这次请求开始计时/);
+  assert.match(started, /5 小时窗口 .* 开始 · .* 重置/);
+  assert.doesNotMatch(started, /从这次请求开始计时|不会因预热提前/);
   const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
   assert.match(server, /started: verdict\.started, reason: verdict\.reason/);
 });
@@ -295,7 +297,7 @@ test('widget, server and package versions stay aligned', () => {
   const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
   const widget = fs.readFileSync(new URL('../Quota Widget WPF.ps1', import.meta.url), 'utf8');
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '1.0.101');
-  assert.match(server, /const APP_VERSION = '1\.0\.101'/);
-  assert.match(widget, /\$script:AppVersion='1\.0\.101'/);
+  assert.equal(pkg.version, '1.0.102');
+  assert.match(server, /const APP_VERSION = '1\.0\.102'/);
+  assert.match(widget, /\$script:AppVersion='1\.0\.102'/);
 });
