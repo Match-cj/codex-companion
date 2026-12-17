@@ -5,16 +5,20 @@ import {
   caretakerNoticeIsLive, statsCounters, sessionStatsDelta, formatCaretakerSessionReport,
 } from '../caretaker-report.mjs';
 
-test('caretakerNoticeIsLive: only decision card and lock (plus caretaker lifecycle) pass through', () => {
-  // 必须实时推的：决策卡、锁屏、托管自身生命周期。
+test('caretakerNoticeIsLive: decision card, lock, failure, stall and caretaker lifecycle pass through', () => {
+  // 必须实时推的：决策卡、锁屏、任务失败、无进展、托管自身生命周期。
   assert.equal(caretakerNoticeIsLive({ type: 'task_approval' }), true);
   assert.equal(caretakerNoticeIsLive({ explicit: 'task_approval' }), true);
   assert.equal(caretakerNoticeIsLive({ explicit: 'caretaker_lock' }), true);
+  assert.equal(caretakerNoticeIsLive({ type: 'task_failed' }), true);
+  assert.equal(caretakerNoticeIsLive({ explicit: 'task_failed' }), true);
+  assert.equal(caretakerNoticeIsLive({ type: 'task_stalled' }), true);
+  assert.equal(caretakerNoticeIsLive({ explicit: 'task_stalled' }), true);
   assert.equal(caretakerNoticeIsLive({ explicit: 'caretaker_start' }), true);
   assert.equal(caretakerNoticeIsLive({ explicit: 'caretaker_stop' }), true);
   assert.equal(caretakerNoticeIsLive({ explicit: 'caretaker_report' }), true);
-  // 其余全部静音：额度、预热、任务开始/完成/失败、接管、无进展、上下文…
-  for (const type of ['quota_reset_soon', 'quota_waste', 'quota_exhausted', 'task_started', 'task_completed', 'task_failed', 'task_stalled', 'takeover_start', 'context_pressure', '']) {
+  // 其余全部静音：额度、预热、任务开始/完成、接管、上下文…
+  for (const type of ['quota_reset_soon', 'quota_waste', 'quota_exhausted', 'task_started', 'task_completed', 'takeover_start', 'context_pressure', '']) {
     assert.equal(caretakerNoticeIsLive({ type }), false, `${type} should be deferred`);
   }
   assert.equal(caretakerNoticeIsLive({ explicit: 'auto_warmup' }), false);

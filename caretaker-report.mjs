@@ -1,16 +1,20 @@
-// 托管期间的「免打扰 + 结束报告」（2026-12-17 v1.0.102）
-// 规则（用户拍板）：托管生效时，只有会卡住任务、必须本人处理的通知照常推飞书——
-// 决策卡(task_approval) 和 锁屏(caretaker_lock)；其余（额度、预热、任务开始/完成/
-// 失败、自动接管、上下文…）一律不推，攒进 config.caretakerDeferredNotices，
+// 托管期间的「免打扰 + 结束报告」（2026-12-17 v1.0.103）
+// 规则（用户拍板 2026-12-17）：托管生效时，会卡住任务或必须本人知晓的通知照常推飞书——
+// 决策卡(task_approval)、锁屏(caretaker_lock)、任务失败(task_failed)、
+// 长时间无进展(task_stalled)、以及托管自身生命周期；其余（额度、预热、任务
+// 开始/完成、自动接管、上下文…）一律不推，攒进 config.caretakerDeferredNotices，
 // 退出托管时在「本次托管报告」里一次性列出来。
 // 纯函数，不碰配置、不碰网络；副作用在 server.mjs 接。
 
 // 这些类型即使在托管中也照常推送。
 // - task_approval：桌面决策卡 / 后台等人拍板，不处理就一直卡着
 // - caretaker_lock：锁屏，Codex 无法自动解锁，任务会停
+// - task_failed：任务最终失败（含额度用尽自动切号失败），人要知道
+// - task_stalled：长时间无进展，可能是繁忙/重连/真卡住，给一次提醒（同一轮去重）
 // - caretaker_start/stop/lock/report：托管自身的生命周期与报告，必须让用户看见
 const CARETAKER_LIVE_TYPES = new Set([
-  'task_approval', 'caretaker_lock', 'caretaker_start', 'caretaker_stop', 'caretaker_report',
+  'task_approval', 'caretaker_lock', 'task_failed', 'task_stalled',
+  'caretaker_start', 'caretaker_stop', 'caretaker_report',
 ]);
 
 // 托管中这条通知是否要照常推送。type = notificationType() 算出来的类型，
