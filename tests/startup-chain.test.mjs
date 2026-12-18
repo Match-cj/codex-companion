@@ -125,6 +125,23 @@ test('server self-heals a stale chain once on startup', () => {
   assert.equal(TASK_NAME, 'Codex Companion');
 });
 
+test('healthy backend still relaunches a dead widget (v1.0.111 regression)', () => {
+  const starter = read('Start Codex Companion.ps1');
+  // The healthy-backend early exit used to skip the widget entirely, so a
+  // widget that died alone could never be healed by the 5-minute task/shortcut.
+  const healthyBranch = starter.indexOf('if (Test-HttpReady $healthUrl)');
+  const widgetCheck = starter.indexOf('Test-WidgetRunning', healthyBranch);
+  const widgetLaunch = starter.indexOf('Start-WidgetProcess', healthyBranch);
+  assert.ok(healthyBranch >= 0, 'healthy-backend branch must exist');
+  assert.ok(widgetCheck > healthyBranch, 'healthy branch must check widget liveness');
+  assert.ok(widgetLaunch > widgetCheck, 'healthy branch must relaunch a missing widget');
+  // The liveness matcher must be built at runtime: a literal match string in
+  // this launcher would match its own command line and can kill itself.
+  assert.match(starter, /\$needle\s*=\s*'Quota'\s*\+\s*' Widget'/);
+  assert.match(starter, /\.ProcessId\s*-ne\s*\$self/);
+  assert.match(starter, /'\*CodexCompanion\*'\s*\+\s*\$needle/);
+});
+
 test('update watchdog never stops the 5-minute self-heal task (v1.0.110 regression)', () => {
   const watchdog = read('Update Watchdog.ps1');
   // Stopping the scheduled task during an update once disabled self-heal forever

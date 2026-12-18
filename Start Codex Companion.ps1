@@ -65,6 +65,39 @@ function Test-HttpReady($url) {
     }
 }
 
+# A healthy backend does not guarantee the floating widget is alive. Both the
+# 5-minute scheduled task and the desktop shortcut land here, so check the
+# widget whenever the backend is already up and relaunch only the missing half.
+# Build the match string at runtime so this launcher can never match itself.
+function Test-WidgetRunning {
+    $needle = 'Quota' + ' Widget'
+    $self = $PID
+    try {
+        $procs = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProcessId -ne $self -and $_.CommandLine -and $_.CommandLine -like ('*CodexCompanion*' + $needle + '*') }
+        return @($procs).Count -gt 0
+    } catch {
+        return $false
+    }
+}
+
+function Start-WidgetProcess {
+    $widgetPath = Join-Path $root 'Quota Widget WPF.ps1'
+    $widgetLauncher = Join-Path $root 'Start Quota Widget.ps1'
+    if ((Test-Path $widgetPath) -and (Test-Path $widgetLauncher)) {
+        Write-Log "Starting widget"
+        try {
+            Start-Process -FilePath $powerShellExe -ArgumentList @('-NoProfile', '-Sta', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"' + $widgetLauncher + '"')) -WindowStyle Hidden
+        } catch {
+            Write-Log ("ERROR starting widget: " + $_.Exception.Message)
+            Show-ErrorBox ("浮窗启动失败：`n" + $_.Exception.Message +
+                           "`n`n服务器仍在运行，可手动打开 http://127.0.0.1:$port/ 查看控制台。")
+        }
+    } else {
+        Write-Log "WARNING: widget script not found at $widgetPath"
+    }
+}
+
 $version = 'unknown'
 try { $version = (Get-Content (Join-Path $root 'package.json') -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json).version } catch {}
 Write-Log "=== Launcher starting (v$version) ==="
@@ -95,10 +128,16 @@ foreach ($proxyName in @('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY')) {
     }
 }
 
-# Already healthy? Then this launch is a no-op. The scheduled task fires
-# periodically to heal a dead backend, not to restart a live one.
+# Backend already up: the old code exited here and left a dead widget unhealed
+# forever (the 5-minute task and the shortcut both take this path). Now repair
+# whichever half is missing without touching the healthy backend.
 if (Test-HttpReady $healthUrl) {
-    Write-Log 'Backend already healthy; nothing to do.'
+    if (Test-WidgetRunning) {
+        Write-Log 'Backend already healthy; widget running; nothing to do.'
+        exit 0
+    }
+    Write-Log 'Backend healthy but widget missing; relaunching widget only.'
+    Start-WidgetProcess
     exit 0
 }
 
@@ -190,20 +229,7 @@ if (-not $ready) {
 }
 
 # 4. Start widget through the UTF-8-safe PowerShell launcher
-$widgetPath = Join-Path $root 'Quota Widget WPF.ps1'
-$widgetLauncher = Join-Path $root 'Start Quota Widget.ps1'
-if ((Test-Path $widgetPath) -and (Test-Path $widgetLauncher)) {
-    Write-Log "Starting widget"
-    try {
-        Start-Process -FilePath $powerShellExe -ArgumentList @('-NoProfile', '-Sta', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"' + $widgetLauncher + '"')) -WindowStyle Hidden
-    } catch {
-        Write-Log ("ERROR starting widget: " + $_.Exception.Message)
-        Show-ErrorBox ("浮窗启动失败：`n" + $_.Exception.Message +
-                       "`n`n服务器仍在运行，可手动打开 http://127.0.0.1:$port/ 查看控制台。")
-    }
-} else {
-    Write-Log "WARNING: widget script not found at $widgetPath"
-}
+Start-WidgetProcess
 
 # 5. Optionally open dashboard
 if (-not $NoBrowser) {

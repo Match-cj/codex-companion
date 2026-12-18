@@ -51,7 +51,7 @@ import { protectCredential, unprotectCredential } from './credential-crypto.mjs'
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.110';
+const APP_VERSION = '1.0.111';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -549,7 +549,7 @@ const pushHistory = (entry) => { ensureHistory(); config.notificationHistory.uns
 const shanghaiDayKey = value => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date(value));
 const sentQuotaNoticeToday = (...needles) => {
   ensureHistory();
-  // 2026-12-18 v1.0.110：托管暂存的额度通知（sent=false）以前不算数，导致状态机一抖就
+  // 2026-12-18 v1.0.111：托管暂存的额度通知（sent=false）以前不算数，导致状态机一抖就
   // 重复暂存同一条、攒进结束报告刷屏。改成「当天报过就算」，含 sent/deferred/quiet-hours。
   return quotaNoticeAlreadyToday(config.notificationHistory, needles, shanghaiDayKey);
 };
