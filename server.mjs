@@ -53,7 +53,7 @@ import { protectCredential, unprotectCredential } from './credential-crypto.mjs'
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.115';
+const APP_VERSION = '1.0.116';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -908,7 +908,7 @@ async function announceDesktopConversation(threadId) {
   const label = await taskConversationLabel(id, activity?.title || '', activity?.cwd || '');
   // Feishu uses the first post line as the topic title. Put the stable
   // project/conversation label there so topic lists remain distinguishable.
-  await notify(`${label}\nCodex 对话已开始\n任务：${id}\n后续完成、图片、HTML 和 429 通知都会进入这个话题。`, { appName: 'Codex 任务', taskId: id, notificationType:'task_started' });
+  await notify(`${label}\nCodex 对话已开始\n任务：${id}\n后续完成、图片、HTML 和通知都会进入这个话题。`, { appName: 'Codex 任务', taskId: id, notificationType:'task_started' });
 }
 
 async function ensureFeishuTaskTopic(threadId) {
