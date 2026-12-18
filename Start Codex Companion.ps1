@@ -1,4 +1,4 @@
-﻿param([switch]$NoBrowser)
+﻿param([switch]$NoBrowser,[switch]$Resume)
 
 $ErrorActionPreference = 'Continue'
 $InformationPreference = 'Continue'
@@ -17,12 +17,23 @@ $port = 17841
 $statusUrl = "http://127.0.0.1:$port/api/status"
 $healthUrl = "http://127.0.0.1:$port/api/health"
 $logFile = Join-Path $root 'launcher.log'
+$manualStopFlag = Join-Path $companionDataRoot 'manual-stop.flag'
 $serverOut = Join-Path $root 'server.stdout.log'
 $serverErr = Join-Path $root 'server.stderr.log'
 
 function Write-Log($msg) {
     $line = "{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $msg
     try { $line | Out-File -FilePath $logFile -Append -Encoding utf8 } catch {}
+}
+
+# A manual exit from the widget menu must stay exited. The flag lives in the
+# roaming data dir (not the install dir) so every launch path sees it.
+function Test-ManualStop {
+    return (Test-Path -LiteralPath $manualStopFlag)
+}
+
+function Clear-ManualStop {
+    try { Remove-Item -LiteralPath $manualStopFlag -Force -ErrorAction Stop } catch {}
 }
 
 function Show-ErrorBox($msg) {
@@ -102,6 +113,19 @@ $version = 'unknown'
 try { $version = (Get-Content (Join-Path $root 'package.json') -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json).version } catch {}
 Write-Log "=== Launcher starting (v$version) ==="
 Write-Log "Data directory: $companionDataRoot"
+
+# Manual exit wins over every automatic launch path: the 5-minute self-heal,
+# the desktop shortcut, and post-update restart all go through here. Only an
+# explicit -Resume (the "restart Companion" shortcut) clears the flag.
+if (Test-ManualStop) {
+    if ($Resume) {
+        Clear-ManualStop
+        Write-Log 'Manual stop flag cleared by explicit resume.'
+    } else {
+        Write-Log 'Manual stop in effect (user exited from widget menu); not starting backend or widget.'
+        exit 0
+    }
+}
 
 # Some tools leave both HTTP_PROXY and http_proxy in the environment block.
 # .NET cannot build the child-process dictionary from that (duplicate key),

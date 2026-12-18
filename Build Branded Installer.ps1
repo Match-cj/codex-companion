@@ -45,7 +45,7 @@ $appFiles = @(
     'Start Codex Companion Background.cmd','Start Codex Companion.cmd','Start Codex Companion.ps1',
     'Start Quota Widget.cmd','Start Quota Widget.ps1','Stop Codex Companion.cmd','Stop Codex Companion.ps1',
     'Uninstall Companion.cmd','Uninstall Companion.ps1',
-    'Update Watchdog.ps1','Desktop Retry Watcher.ps1','Desktop Advance.ps1',
+    'Update Watchdog.ps1','Desktop Retry Watcher.ps1','Desktop Advance.ps1','重新启动Companion.bat',
     'LICENSE','PRIVACY.md','SECURITY.md','THIRD_PARTY.md','CHANGELOG.md'
 )
 

@@ -51,7 +51,7 @@ import { protectCredential, unprotectCredential } from './credential-crypto.mjs'
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.111';
+const APP_VERSION = '1.0.112';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -4206,6 +4206,8 @@ async function handle(req, res) {
     }
     if (req.method==='POST'&&u.pathname==='/api/shutdown'){
       if(!isLoopback(req.socket.remoteAddress))return send(res,403,{error:'退出 Companion 只能在本机操作'});
+      // 手动退出就是真的退出：写标记，5 分钟自愈和快捷方式都不再把它拉回来。
+      try{writeFileSync(path.join(appDir,'manual-stop.flag'),JSON.stringify({at:new Date().toISOString(),reason:'api-shutdown'}));}catch{}
       send(res,200,{ok:true,message:'Companion 正在退出。'});
       setTimeout(()=>{
         try{codex?.close();}catch{}

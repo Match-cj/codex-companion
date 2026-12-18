@@ -109,7 +109,7 @@ test('installer payload carries no VBS but carries the new PowerShell launchers'
   assert.doesNotMatch(build, /Launcher\.vbs|Worker\.vbs|Launch Quota Widget\.vbs/);
   assert.match(build, /Start Quota Widget\.ps1/);
   // The comma bug previously concatenated the last two entries into one string.
-  assert.match(build, /'Desktop Retry Watcher\.ps1',\s*'Desktop Advance\.ps1',\s*\n\s*'LICENSE'/);
+  assert.match(build, /'Desktop Retry Watcher\.ps1',\s*'Desktop Advance\.ps1',\s*'重新启动Companion\.bat',\s*\n\s*'LICENSE'/);
 });
 
 test('all VBS launchers are gone from the source tree', () => {
@@ -140,6 +140,41 @@ test('healthy backend still relaunches a dead widget (v1.0.111 regression)', () 
   assert.match(starter, /\$needle\s*=\s*'Quota'\s*\+\s*' Widget'/);
   assert.match(starter, /\.ProcessId\s*-ne\s*\$self/);
   assert.match(starter, /'\*CodexCompanion\*'\s*\+\s*\$needle/);
+});
+
+test('manual exit stays exited until an explicit resume (v1.0.112 regression)', () => {
+  const starter = read('Start Codex Companion.ps1');
+  const widget = read('Quota Widget WPF.ps1');
+  const server = read('server.mjs');
+  const resumeBat = read('重新启动Companion.bat');
+
+  assert.match(starter, /\[switch\]\$Resume/);
+  assert.match(starter, /manual-stop\.flag/);
+  // The flag check must run before every auto-start path, including the
+  // healthy-backend widget relaunch added in v1.0.112.
+  const flagCheck = starter.indexOf('if (Test-ManualStop)');
+  const healthyBranch = starter.indexOf('if (Test-HttpReady $healthUrl)');
+  assert.ok(flagCheck >= 0 && flagCheck < healthyBranch, 'manual stop must win over auto-relaunch');
+  assert.ok(starter.indexOf('Clear-ManualStop', flagCheck) > flagCheck, 'resume must clear the flag');
+
+  assert.match(widget, /Set-ManualStopFlag 'widget-exit'/);
+  assert.match(widget, /Set-ManualStopFlag 'companion-exit'/);
+  assert.match(server, /path\.join\(appDir,'manual-stop\.flag'\)/);
+  assert.match(resumeBat, /-Resume/);
+  assert.match(read('Build Branded Installer.ps1'), /重新启动Companion\.bat/);
+});
+
+test('right-click menu shares one status request so the widget does not freeze', () => {
+  const widget = read('Quota Widget WPF.ps1');
+  const opened = widget.indexOf('$Menu.Add_Opened({$script:MenuOpen=$true;$st=Get-Status;');
+  assert.ok(opened >= 0, 'menu open must fetch status once');
+  const callback = widget.slice(opened, widget.indexOf('});', opened) + 3);
+  assert.equal((callback.match(/Get-Status/g) || []).length, 1, 'only one network call when the menu opens');
+  assert.match(widget, /\/api\/status" -TimeoutSec 2/);
+  // Warm-up polling used to call the full Update-Widget on every 800 ms tick;
+  // with a stuck backend that froze the UI for 25 * 4 s. It now stops as soon
+  // as one status is available and gives up after 6 tries.
+  assert.match(widget, /if\(\$null-ne\$script:Status\)\{\$Warm\.Stop\(\);return\}/);
 });
 
 test('update watchdog never stops the 5-minute self-heal task (v1.0.110 regression)', () => {
