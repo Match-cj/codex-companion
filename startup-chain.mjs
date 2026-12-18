@@ -30,8 +30,14 @@ export function taskActionIsStale(action) {
   return false;
 }
 
-// A shortcut is stale if it uses wscript/cscript, names a VBS, or launches
-// powershell.exe directly (Terminal flash on double-click in Windows 11).
+// A shortcut is stale if it uses wscript/cscript, names a VBS, launches
+// powershell.exe directly (Terminal flash on Windows 11), or — the v1.0.113
+// case — is a desktop shortcut to the launcher without -Resume. Such an icon
+// looks dead after the user exits from the widget menu: the manual-exit flag
+// blocks even an explicit double-click. Re-registering Install Companion.ps1
+// rebuilds it with -Resume. Scheduled tasks are checked separately by
+// taskActionIsStale and deliberately keep NO -Resume (self-heal must respect a
+// manual exit).
 export function shortcutIsStale(shortcut) {
   if (!shortcut) return false;
   const target = String(shortcut.TargetPath || '').toLowerCase();
@@ -40,6 +46,7 @@ export function shortcutIsStale(shortcut) {
   if (args.includes('.vbs')) return true;
   const directPowerShell = target.endsWith('powershell.exe') || target.endsWith('\\powershell.exe');
   if (directPowerShell && args.includes('start codex companion.ps1')) return true;
+  if (args.includes('start codex companion.ps1') && !args.includes('-resume')) return true;
   return false;
 }
 

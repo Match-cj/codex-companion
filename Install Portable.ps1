@@ -111,7 +111,9 @@ try {
     # VBS worker was quarantined by antivirus and broke first-run startup.
     $powerShellExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
     if (-not (Test-Path -LiteralPath $powerShellExe)) { $powerShellExe = 'powershell.exe' }
-    & $powerShellExe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File (Join-Path $destination 'Start Codex Companion.ps1') -NoBrowser
+    # Installing/reinstalling is an explicit user action: clear any stale
+    # manual-exit flag left by a previous install (data is kept on uninstall).
+    & $powerShellExe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File (Join-Path $destination 'Start Codex Companion.ps1') -NoBrowser -Resume
     $status = $null
     $healthError = ''
     # The launcher can make two 45-second attempts on a cold/antivirus-scanned
@@ -176,7 +178,7 @@ catch {
             $oldInstall = Join-Path $destination 'Install Companion.ps1'
             if (Test-Path -LiteralPath $oldInstall) { try { & $oldInstall } catch {} }
             $oldStart = Join-Path $destination 'Start Codex Companion.ps1'
-            if (Test-Path -LiteralPath $oldStart) { & $oldStart -NoBrowser }
+            if (Test-Path -LiteralPath $oldStart) { & $oldStart -NoBrowser -Resume }
         }
     }
     elseif (Test-Path -LiteralPath $destination) {

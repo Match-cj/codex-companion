@@ -31,7 +31,11 @@ if ($missing.Count -gt 0) {
 $launcher = Join-Path $root 'Start Codex Companion.ps1'
 $powerShellExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
 if (-not (Test-Path -LiteralPath $powerShellExe)) { $powerShellExe = 'powershell.exe' }
-$launchArgs = '-NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $launcher + '" -NoBrowser'
+# A double-click on the desktop icon is an explicit "start it" action, not an
+# automatic heal. It must clear a manual-exit flag, otherwise the icon looks
+# dead after the user exits from the widget menu. The scheduled task and the
+# update watchdog deliberately do NOT pass -Resume, so manual exits still stick.
+$launchArgs = '-NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $launcher + '" -NoBrowser -Resume'
 # Windows 11 hands console apps to Windows Terminal, which ignores
 # -WindowStyle Hidden. Launch through the headless legacy console host so
 # neither the scheduled task nor a desktop double-click paints a Terminal window.

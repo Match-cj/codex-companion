@@ -66,11 +66,33 @@ test('direct-PowerShell shortcut is stale (flashes Terminal on double-click)', (
   assert.equal(shortcutIsStale(null), false);
 });
 
-test('headless conhost shortcut is healthy', () => {
+test('headless conhost desktop shortcut with explicit resume is healthy', () => {
   assert.equal(shortcutIsStale({
     TargetPath: 'C:\\Windows\\System32\\conhost.exe',
-    Arguments: '--headless "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\\...\\Start Codex Companion.ps1" -NoBrowser',
+    Arguments: '--headless "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\\...\\Start Codex Companion.ps1" -NoBrowser -Resume',
   }), false);
+});
+
+test('desktop shortcut without -Resume is stale so a manual exit can be undone by a double-click (v1.0.113 regression)', () => {
+  assert.equal(shortcutIsStale({
+    TargetPath: 'conhost.exe',
+    Arguments: '--headless ps.exe -File "Start Codex Companion.ps1" -NoBrowser',
+  }), true);
+  assert.match(read('Install Companion.ps1'), /-Resume/, 'desktop shortcut must pass -Resume');
+});
+
+test('automatic launch paths still respect a manual exit (v1.0.112 regression)', () => {
+  // Self-heal task and update watchdog must NOT pass -Resume: only an
+  // explicit user action may clear the manual-exit flag.
+  const startup = read('Install Startup Task.ps1');
+  const watchdog = read('Update Watchdog.ps1');
+  assert.doesNotMatch(startup, /-Resume/);
+  const code = watchdog.split('\n').filter(l => !l.trimStart().startsWith('#')).join('\n');
+  assert.doesNotMatch(code, /-Resume/);
+  const starter = read('Start Codex Companion.ps1');
+  const flagCheck = starter.indexOf('if (Test-ManualStop)');
+  const healthyBranch = starter.indexOf('if (Test-HttpReady $healthUrl)');
+  assert.ok(flagCheck >= 0 && flagCheck < healthyBranch);
 });
 
 test('install scripts no longer register wscript/VBS, and load PowerShell directly', () => {

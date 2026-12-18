@@ -79,10 +79,19 @@ try {
     }
     Copy-Item -LiteralPath $node -Destination (Join-Path $runtimeRoot 'node.exe')
 
+    # npm writes the NODE_TLS_REJECT_UNAUTHORIZED warning to stderr. With
+    # ErrorActionPreference=Stop, PowerShell 5.1 turns that harmless warning
+    # into a terminating error and aborts the whole build. Keep the exit code
+    # check (the real signal) but let npm's stderr through as non-terminating.
+    $eapBeforeNpm = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     & $npm ci --prefix $payloadRoot --omit=dev --ignore-scripts --no-audit --no-fund
+    $ErrorActionPreference = $eapBeforeNpm
     if ($LASTEXITCODE -ne 0) { throw '飞书长连接运行依赖下载失败。' }
 
+    $ErrorActionPreference = 'Continue'
     & $npm install --prefix $depsRoot "@openai/codex@$CodexVersion" --omit=dev --ignore-scripts --no-audit --no-fund
+    $ErrorActionPreference = $eapBeforeNpm
     if ($LASTEXITCODE -ne 0) { throw "Codex CLI $CodexVersion 下载失败。" }
     $vendorCandidates = @(
         (Join-Path $depsRoot 'node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc'),
