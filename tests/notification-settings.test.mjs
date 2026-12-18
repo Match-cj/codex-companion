@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { notificationEnabled, notificationRules, notificationType, resetReminderLeads, validateNotificationSettings, nextResetReminder, nextWasteReminder, planExpiryStale, planExpirySuffix, parseClockMinutes, shanghaiClockMinutes, inQuietHours, quietHoursMutes, migrateQuietHours, QUIET_HOURS_DEFAULT_VERSION } from '../notification-settings.mjs';
+import { notificationEnabled, notificationRules, notificationType, resetReminderLeads, validateNotificationSettings, nextResetReminder, nextWasteReminder, quotaNoticeAlreadyToday, planExpiryStale, planExpirySuffix, parseClockMinutes, shanghaiClockMinutes, inQuietHours, quietHoursMutes, migrateQuietHours, QUIET_HOURS_DEFAULT_VERSION } from '../notification-settings.mjs';
 
 test('paid plan with past expiry is stale data, not a real expiry (no scary text, suffix suppressed)', () => {
   const past = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
@@ -192,4 +192,45 @@ test('validateNotificationSettings handles the opt-in auto warmup toggle', () =>
   assert.throws(() => validateNotificationSettings({ autoWarmupEnabled: 'yes' }), /自动预热开关/);
   assert.throws(() => validateNotificationSettings({ autoWarmupIntervalMinutes: 2 }), /自动预热间隔/);
   assert.throws(() => validateNotificationSettings({ autoWarmupIntervalMinutes: 500 }), /自动预热间隔/);
+});
+
+// 2026-12-18 v1.0.108：托管重复报旧号额度 —— 去重必须把「暂存但未推送」也算报过。
+const shanghaiDay = value => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date(value));
+const NOW = Date.parse('2026-12-18T10:00:00+08:00');
+const quotaBody = 'Codex 额度已用尽\n账号：设计二组\n类型：5 小时额度';
+const needles = ['Codex 额度已用尽', '账号：设计二组', '类型：5 小时额度'];
+
+test('quotaNoticeAlreadyToday：真正推送过的当天不再报', () => {
+  const history = [{ at: NOW - 3600e3, appName: 'Codex 额度', body: quotaBody, sent: true }];
+  assert.equal(quotaNoticeAlreadyToday(history, needles, shanghaiDay, NOW), true);
+});
+
+test('quotaNoticeAlreadyToday：托管暂存（sent=false / caretaker-deferred）也算报过，不再重复暂存', () => {
+  // 这正是昨晚报告里同一条「设计二组已用尽」被攒了 5 次的根因。
+  const history = [{ at: NOW - 1800e3, appName: 'Codex 额度', body: quotaBody, sent: false, reason: 'caretaker-deferred' }];
+  assert.equal(quotaNoticeAlreadyToday(history, needles, shanghaiDay, NOW), true);
+});
+
+test('quotaNoticeAlreadyToday：免打扰暂存也算报过', () => {
+  const history = [{ at: NOW - 1800e3, appName: 'Codex 额度', body: quotaBody, sent: false, reason: 'quiet-hours' }];
+  assert.equal(quotaNoticeAlreadyToday(history, needles, shanghaiDay, NOW), true);
+});
+
+test('quotaNoticeAlreadyToday：跨天允许再报（新的一天是新周期）', () => {
+  const history = [{ at: NOW - 25 * 3600e3, appName: 'Codex 额度', body: quotaBody, sent: true }];
+  assert.equal(quotaNoticeAlreadyToday(history, needles, shanghaiDay, NOW), false);
+});
+
+test('quotaNoticeAlreadyToday：没发成功的（muted/type-disabled/异常）不算，允许补报', () => {
+  for (const reason of ['muted', 'type-disabled', 'send-error']) {
+    const history = [{ at: NOW - 600e3, appName: 'Codex 额度', body: quotaBody, sent: false, reason }];
+    assert.equal(quotaNoticeAlreadyToday(history, needles, shanghaiDay, NOW), false, `${reason} 应允许补报`);
+  }
+});
+
+test('quotaNoticeAlreadyToday：别的账号 / 别的类型 / 别的 app 不算同一条', () => {
+  const base = { at: NOW - 600e3, appName: 'Codex 额度', sent: true };
+  assert.equal(quotaNoticeAlreadyToday([{ ...base, body: 'Codex 额度已用尽\n账号：品牌组\n类型：5 小时额度' }], needles, shanghaiDay, NOW), false);
+  assert.equal(quotaNoticeAlreadyToday([{ ...base, body: 'Codex 额度已用尽\n账号：设计二组\n类型：周额度' }], needles, shanghaiDay, NOW), false);
+  assert.equal(quotaNoticeAlreadyToday([{ ...base, appName: '其它', body: quotaBody }], needles, shanghaiDay, NOW), false);
 });

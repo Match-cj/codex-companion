@@ -109,7 +109,7 @@ test('installer payload carries no VBS but carries the new PowerShell launchers'
   assert.doesNotMatch(build, /Launcher\.vbs|Worker\.vbs|Launch Quota Widget\.vbs/);
   assert.match(build, /Start Quota Widget\.ps1/);
   // The comma bug previously concatenated the last two entries into one string.
-  assert.match(build, /'Desktop Retry Watcher\.ps1',\s*\n\s*'LICENSE'/);
+  assert.match(build, /'Desktop Retry Watcher\.ps1',\s*'Desktop Advance\.ps1',\s*\n\s*'LICENSE'/);
 });
 
 test('all VBS launchers are gone from the source tree', () => {

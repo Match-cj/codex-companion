@@ -215,6 +215,27 @@ export function planExpirySuffix(account) {
 
 // 防浪费提醒：5 小时额度快重置了但还剩很多，提醒一次别浪费。
 // 每个账号、每个重置周期最多一次；官方重置时间偶有一两秒抖动，±120 秒内视为同一周期。
+// 当天是否已经为「同一条额度通知」报过（含托管暂存）。
+// 托管期间次要通知被 notify() 暂存：sent=false、reason='caretaker-deferred'，
+// 旧的去重只认 sent=true，于是状态机一抖动就重复暂存同一条，攒进结束报告刷屏。
+// 判据：今天 + appName=Codex 额度 + 指定特征串全命中，且不是 type-disabled/muted 这类「没发成功」的失败态。
+// 注意只用于「额度已用尽/即将重置」这类幂等通知，不用于图片回传失败等需要重试的条目。
+export function quotaNoticeAlreadyToday(history, needles, dayKeyOf, now = Date.now()) {
+  const list = Array.isArray(history) ? history : [];
+  const today = dayKeyOf ? dayKeyOf(now) : new Date(now).toISOString().slice(0, 10);
+  const wanted = (Array.isArray(needles) ? needles : [needles]).map(v => String(v));
+  return list.some(item => {
+    if (!item || item.appName !== 'Codex 额度') return false;
+    // type-disabled / muted / 发送异常 = 没真正报给用户，允许下次补报；其余（sent/deferred/quiet）都算报过。
+    if (['type-disabled', 'muted', 'feishu-not-configured'].includes(item.reason)) return false;
+    if (item.reason && /fail|error|异常|失败/.test(String(item.reason))) return false;
+    const day = dayKeyOf ? dayKeyOf(item.at) : new Date(item.at).toISOString().slice(0, 10);
+    if (day !== today) return false;
+    const body = String(item.body || '');
+    return wanted.every(needle => body.includes(needle));
+  });
+}
+
 export function nextWasteReminder(ledger,key,{resetAt,now,leadMinutes,remainingPercent,minPercent,windowMinutes}) {
   const lead=Number(leadMinutes)>0?Number(leadMinutes):30;
   const min=Number(minPercent)>0?Number(minPercent):30;

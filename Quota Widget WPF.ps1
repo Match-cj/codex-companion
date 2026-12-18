@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 Add-Type 'using System; using System.Runtime.InteropServices; public static class CompanionMouse { [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key); [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags); [DllImport("user32.dll", EntryPoint="GetWindowLongW")] public static extern int GetWindowLong(IntPtr hwnd, int index); [DllImport("user32.dll", EntryPoint="SetWindowLongW")] public static extern int SetWindowLong(IntPtr hwnd, int index, int value); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }'
-$script:Port=$Port; $script:AppVersion='1.0.103'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:WarmupJob=$null; $script:WarmupPollTimer=$null; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
+$script:Port=$Port; $script:AppVersion='1.0.109'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:WarmupJob=$null; $script:WarmupPollTimer=$null; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
 $mutexName=if($SelfTest){'Global\CodexCompanionQuotaWidget_v5_selftest'}else{'Global\CodexCompanionQuotaWidget_v5'}
 $script:Mutex=New-Object System.Threading.Mutex($false,$mutexName); if(-not $script:Mutex.WaitOne(0,$false)){exit}
 $Transparent=[Windows.Media.Brushes]::Transparent
@@ -18,9 +18,10 @@ $PlusBadgeBg=New-Object Windows.Media.SolidColorBrush([Windows.Media.Color]::Fro
 $PlusBadgeFg=New-Object Windows.Media.SolidColorBrush([Windows.Media.Color]::FromRgb(196,207,255))
 $UpdateBadgeBg=New-Object Windows.Media.SolidColorBrush([Windows.Media.Color]::FromRgb(47,107,222))
 $UpdateBadgeFg=[Windows.Media.Brushes]::White
-# 托管中标识（2026-12-16）：不再用左上角小角标，托管时圆环中间直接显示大号紫色「托」。
+# 托管中标识（2026-12-17）：不再用左上角小角标，托管时圆环中间直接显示一个机器人🤖。
 # 这个紫色同时用作详情面板里托管态的强调色。
 $CaretakerBadgeBg=New-Object Windows.Media.SolidColorBrush([Windows.Media.Color]::FromRgb(124,77,196))
+$CaretakerRobot=[string]::Concat([char]0xD83E,[char]0xDD16) # 🤖 机器人；emoji 是 UTF-16 代理对，必须用两个 char 拼，单 [char]0x1F916 会抛异常
 $FreeBadgeBg=New-Object Windows.Media.SolidColorBrush([Windows.Media.Color]::FromRgb(41,75,71))
 $FreeBadgeFg=New-Object Windows.Media.SolidColorBrush([Windows.Media.Color]::FromRgb(169,243,221))
 $ProBadgeBg=New-Object Windows.Media.SolidColorBrush([Windows.Media.Color]::FromRgb(77,57,24))
@@ -198,18 +199,18 @@ $updateBadgeHandler={param($sender,$eventArgs)$eventArgs.Handled=$true;Update-Co
 $script:UpdateBadge.Add_PreviewMouseLeftButtonDown($updateBadgeHandler)
 if($SelfTest){$script:TestUpdateHandler=$updateBadgeHandler}
 $Root.Children.Add($script:UpdateBadge)|Out-Null
-# 托管中标识（2026-12-16）：用户要看的是「托管生效了没有」，不是此时的额度数字。
-# 所以托管时圆环中间直接换成一个大号「托」，原来的左上角小角标彻底去掉。
-# 关闭托管后必须把字号和颜色恢复，否则数字会一直是大紫色。
+# 托管中标识（2026-12-17）：用户要看的是「托管生效了没有」，不是此时的额度数字。
+# 所以托管时圆环中间直接换成一个机器人🤖，原来的左上角小角标彻底去掉。
+# 关闭托管后必须把字号/字体/颜色恢复，否则数字会一直是机器人的样式。
 function Update-CaretakerIndicator($status){
  $active=$false
  if($null-ne$status -and $null-ne$status.config -and $status.config.PSObject.Properties['caretakerActive']){$active=[bool]$status.config.caretakerActive}
  if($active){
-  $Number.Text='托';$Number.FontSize=34;$Number.Foreground=$CaretakerBadgeBg
+  $Number.Text=$CaretakerRobot;$Number.FontSize=30;$Number.FontFamily='Segoe UI Emoji';$Number.Foreground=$CaretakerBadgeBg
   $Arc.Stroke=$CaretakerBadgeBg;$Arc.Data=$null
   $Number.ToolTip='托管生效中：会自动推进任务、用尽额度时接力切号，期间可能抢鼠标/置顶 Codex。手动开=立即全天；到点自动开的才是夜间托管。'
  }else{
-  $Number.FontSize=22;$Number.ToolTip=$null
+  $Number.FontSize=22;$Number.FontFamily='Microsoft YaHei UI';$Number.ToolTip=$null
  }
  return $active
 }
@@ -780,10 +781,10 @@ if($SelfTest){
  $badgeShownWithUpdate=($script:UpdateBadge.Visibility-eq'Visible')
  if($null-ne$script:TestUpdateHandler){& $script:TestUpdateHandler $script:UpdateBadge ([pscustomobject]@{Handled=$false})}
  $badgeClickInvocations=$script:UpdateButtonInvocations
- # 托管中（2026-12-16）：中间数字换成大号「托」；关掉后必须恢复成数字和原字号。
+ # 托管中（2026-12-17）：中间数字换成机器人🤖；关掉后必须恢复成数字和原字号/字体。
  $numberBeforeCaretaker=[string]$Number.Text
  Update-CaretakerIndicator ([pscustomobject]@{config=[pscustomobject]@{caretakerActive=$true}})
- $caretakerCenterShown=($Number.Text-eq'托'-and$Number.FontSize-ge 30)
+ $caretakerCenterShown=($Number.Text-eq[string]$CaretakerRobot-and$Number.FontSize-ge 28)
  # 用真实刷新路径恢复：自检状态里没有 caretakerActive，Update-Widget 必须把数字和字号都还原。
  Update-Widget
  $caretakerCenterRestored=($Number.Text-eq$numberBeforeCaretaker-and$Number.FontSize-eq 22)

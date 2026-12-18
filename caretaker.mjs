@@ -141,6 +141,76 @@ export function quotaCaretakerDecision({ active = null, others = [], now = Date.
   return { should: true, reason: 'switch', target: candidates[0].account, targets: candidates.map(item => item.account) };
 }
 
+// 托管主动选号（2026-12-18 用户拍板）：额度重置会抹平已用量，所以「临近重置的号
+// 现在用等于免费额度，该先用；重支点远、快见底的号留着慢慢用」。
+// 注意这不违背「额度只做信息层」的旧原则——那是禁止软件自作主张弹窗建议浪费，
+// 这里是用户明确要求的托管执行策略，只在托管时段、无人值守时生效。
+// 两道硬约束不破：① 5h 或周额度见底（扣掉给同事的预留后）的号不能当目标；
+// ② 给同事留的额度不能被挤占（沿用 usableQuota 的 reserve）。
+export function caretakerAccountPlan(account, { now = Date.now(), perWorkday = 10, primaryReserve = 30 } = {}) {
+  const usage = account?.usage || {};
+  const primary = remainingPercent(usage.primary_used_percent);
+  const weekly = remainingPercent(usage.secondary_used_percent);
+  const weeklyResetAt = Number(usage.secondary_resets_at) || 0;
+  const primaryResetAt = Number(usage.primary_resets_at) || 0;
+  const usable = usableQuota(account, { now, perWorkday, primaryReserve });
+  const hoursTo = resetAt => (!Number.isFinite(resetAt) || resetAt <= 0) ? null : (resetAt - now / 1000) / 3600;
+  const weeklyHours = hoursTo(weeklyResetAt);
+  const primaryHours = hoursTo(primaryResetAt);
+  // 重置紧迫度：越临近重置，当前额度越「不用就作废」，越该先消耗掉。
+  // 6h 内=1；12h=0.75；24h=0.45；72h=0.15；更远=0（视为不紧迫）。
+  const urgency = hours => {
+    if (hours === null) return 0;
+    if (hours < 0) return 1;      // 重置时间已过但读数还没更新：当作马上重置。
+    if (hours <= 6) return 1;
+    if (hours <= 12) return 0.75;
+    if (hours <= 24) return 0.45;
+    if (hours <= 72) return 0.15;
+    return 0;
+  };
+  const weeklyUrgency = urgency(weeklyHours);
+  const primaryUrgency = urgency(primaryHours);
+  const canWork = usable.available;
+  // 评分：能干活是前提（+1000）；临近重置优先；其次 5h 剩余（眼下能撑多久）与
+  // 周剩余扣预留（后劲）。当前号能干活时，只有明显领先才值得付切号代价。
+  const score = (canWork ? 1000 : 0)
+    + weeklyUrgency * 40
+    + primaryUrgency * 20
+    + (primary ?? 0) * 0.25
+    + (usable.usableWeekly ?? 0) * 0.15;
+  return { account, canWork, primary, weekly, usable, weeklyResetAt, weeklyHours, score };
+}
+
+// 主动选号决策。当前号见底=救命切，无视 cooldown；当前号还能干=优化切，
+// 必须「最优号明显更优 + 距上次切号够久 + 没有别的窗口在跑」才动手。
+export function caretakerProactiveSwitch({ accounts = [], activeId = '', now = Date.now(), perWorkday = 10, primaryReserve = 30, minScoreGap = 25, busyCount = 0, lastSwitchAt = 0, cooldownMinutes = 120 } = {}) {
+  if (busyCount > 0) return { should: false, reason: 'busy-windows' };
+  const plans = (Array.isArray(accounts) ? accounts : []).filter(Boolean)
+    .map(account => caretakerAccountPlan(account, { now, perWorkday, primaryReserve }));
+  const activePlan = plans.find(p => String(p.account.id) === String(activeId));
+  if (!activePlan) return { should: false, reason: 'no-active' };
+  const activeExhausted = !activePlan.canWork;
+  const candidates = plans.filter(p => p.canWork && String(p.account.id) !== String(activeId))
+    .sort((a, b) => b.score - a.score);
+  const best = candidates[0];
+  if (!best) return { should: false, reason: 'no-target-with-reserve' };
+  const gap = best.score - activePlan.score;
+  if (!activeExhausted) {
+    if (Number.isFinite(lastSwitchAt) && lastSwitchAt > 0 && now - lastSwitchAt < cooldownMinutes * 60000) {
+      return { should: false, reason: 'cooldown', gap: Math.round(gap) };
+    }
+    if (gap < minScoreGap) return { should: false, reason: 'not-worth-switching', gap: Math.round(gap) };
+  }
+  return {
+    should: true,
+    reason: activeExhausted ? 'active-exhausted' : 'better-target',
+    target: best.account,
+    targetScore: Math.round(best.score),
+    activeScore: Math.round(activePlan.score),
+    gap: Math.round(gap),
+  };
+}
+
 // 本轮有没有实质产出：空话 / 极短 / 纯排队提示都算「没推进」。
 export function hasSubstantiveOutput(finalText) {
   const text = String(finalText || '').trim();

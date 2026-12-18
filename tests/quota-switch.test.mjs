@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import vm from 'node:vm';
 import {
   isQuotaExhaustedText,
   quotaLeft,
@@ -113,4 +114,58 @@ test('webpage exposes the toggle and saves it', () => {
   assert.match(dashboard, /id="quotaAutoSwitch"/);
   assert.match(dashboard, /async function saveQuotaSwitch\(\)/);
   assert.match(dashboard, /autoSwitchAccountOnQuotaExhausted/);
+});
+
+// 2026-12-17：自动切号必须重启桌面 Codex，否则 auth.json 换了、屏幕窗口还挂旧号，
+// 用户看到「没额度、发送键置灰」。三条自动入口都汇聚到 performQuotaSwitch，在这里收口。
+function loadPerformQuotaSwitch(overrides = {}) {
+  const calls = [];
+  const target = { id: 'brand', display_name: '品牌组' };
+  const c = {
+    accountDisplayName: a => a.display_name,
+    tasks: new Map(),
+    isCodexDesktopRunning: async () => true,
+    closeCodexDesktop: async () => { calls.push('close'); return { stopped: 1 }; },
+    switchNativeAccount: async id => { calls.push(`switch:${id}`); if (overrides.switchFails) throw Error('switch failed'); },
+    refreshAccounts: async () => { calls.push('refresh'); },
+    accounts: [{ id: 'brand', is_active: true }],
+    continueOnCurrentAccount: async () => { calls.push('continue'); return { continued: true }; },
+    launchCodexDesktop: () => { calls.push('launch'); },
+    console: { log() {}, warn() {}, error() {} },
+    humanError: e => String(e?.message || e),
+    ...overrides,
+  };
+  vm.createContext(c);
+  const start = server.indexOf('async function performQuotaSwitch(');
+  const end = server.indexOf('async function handleQuotaExhaustedFailure(', start);
+  vm.runInContext(server.slice(start, end), c);
+  return { c, calls, target };
+}
+
+test('auto quota switch closes desktop before swapping auth.json and relaunches after', async () => {
+  const { c, calls, target } = loadPerformQuotaSwitch();
+  const result = await c.performQuotaSwitch(target, { continueAfter: true });
+  assert.equal(result.continued, true);
+  // 顺序必须：先关桌面端 → 再换 auth.json → 续跑 → 最后重开桌面端加载新号。
+  assert.deepEqual(calls, ['close', 'switch:brand', 'refresh', 'continue', 'launch']);
+});
+
+test('auto quota switch skips close/relaunch when desktop was not open', async () => {
+  const { c, calls, target } = loadPerformQuotaSwitch({ isCodexDesktopRunning: async () => false });
+  await c.performQuotaSwitch(target, { continueAfter: false });
+  assert.deepEqual(calls, ['switch:brand', 'refresh']);
+});
+
+test('auto quota switch relaunches desktop even when switching fails', async () => {
+  const { c, calls, target } = loadPerformQuotaSwitch({ switchFails: true });
+  await assert.rejects(() => c.performQuotaSwitch(target, { continueAfter: true }), /switch failed/);
+  assert.ok(calls.includes('close'), 'desktop must be closed before failed switch');
+  assert.equal(calls.at(-1), 'launch', 'desktop must be relaunched even on failure');
+});
+
+test('auto quota switch refuses while other tasks are running', async () => {
+  const { c, calls, target } = loadPerformQuotaSwitch();
+  c.tasks.set('other', { id: 'other', status: 'running' });
+  await assert.rejects(() => c.performQuotaSwitch(target, {}), /还有 1 个对话在跑/);
+  assert.deepEqual(calls, [], 'must not touch desktop when refusing');
 });

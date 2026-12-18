@@ -5,7 +5,7 @@ import {
   ADVANCE_PROMPT, CARETAKER_DEFAULT_VERSION, migrateCaretaker, inCaretakerWindow, caretakerActive,
   caretakerAutoScheduleShouldEnable, caretakerAutoScheduleShouldDisable,
   shanghaiWeekday, remainingWorkdays, reservedWeeklyPercent,
-  usableQuota, primaryExhausted, quotaCaretakerDecision,
+  usableQuota, primaryExhausted, quotaCaretakerDecision, caretakerAccountPlan, caretakerProactiveSwitch,
   hasSubstantiveOutput, advanceDecision, parseDecisionNotes, decisionRecord,
   caretakerDayKey, freshCaretakerStats, ensureCaretakerStats, accumulateQuotaUsage,
   bumpCaretakerStat, bumpCaretakerCompleted, formatCaretakerSummary, syncRetryCount,
@@ -329,4 +329,104 @@ test('formatCaretakerSummary：锁屏时提示无法推进，解锁后提示被�
   assert.match(wasLocked, /被锁屏 3 次/);
   // 不传 session 时保持向后兼容（旧调用签名）
   assert.doesNotMatch(formatCaretakerSummary(stats, now), /锁屏/);
+});
+
+// ===== 2026-12-18 主动选号：临近重置优先 + 护栏 =====
+const WEEKEND = at(6); // 周六，周额度不预留，score 比较只看重置紧迫度和剩余
+const acct = (id, { primary = 80, weekly = 80, weeklyResetHours = 72, primaryResetHours = 3 } = {}) => ({
+  id,
+  usage: {
+    primary_used_percent: 100 - primary,
+    secondary_used_percent: 100 - weekly,
+    primary_resets_at: (WEEKEND / 1000) + primaryResetHours * 3600,
+    secondary_resets_at: (WEEKEND / 1000) + weeklyResetHours * 3600,
+  },
+});
+
+test('caretakerAccountPlan：临近周重置的号得分更高（不用就作废，该先用）', () => {
+  const soon = caretakerAccountPlan(acct('soon', { weeklyResetHours: 2 }), { now: WEEKEND });
+  const far = caretakerAccountPlan(acct('far', { weeklyResetHours: 200 }), { now: WEEKEND });
+  assert.equal(soon.canWork, true);
+  assert.equal(far.canWork, true);
+  assert.ok(soon.score > far.score, `soon(${soon.score.toFixed(1)}) 应高于 far(${far.score.toFixed(1)})`);
+});
+
+test('caretakerAccountPlan：额度见底（扣预留后不可动用）不能当目标', () => {
+  // 工作日周三：周剩 20% 但预留 30% -> 不可动用
+  const wed = at(3);
+  const poor = {
+    id: 'poor',
+    usage: { primary_used_percent: 0, secondary_used_percent: 80, secondary_resets_at: (wed / 1000) + 3600, primary_resets_at: (wed / 1000) + 3600 },
+  };
+  const plan = caretakerAccountPlan(poor, { now: wed, perWorkday: 10 });
+  assert.equal(plan.usable.available, false);
+  assert.equal(plan.canWork, false);
+});
+
+test('caretakerProactiveSwitch：当前号还能用、别的号临近重置明显更优 -> 主动切', () => {
+  const active = acct('active', { primary: 80, weekly: 80, weeklyResetHours: 200 });
+  const soon = acct('soon', { primary: 80, weekly: 80, weeklyResetHours: 2 });
+  const d = caretakerProactiveSwitch({ accounts: [active, soon], activeId: 'active', now: WEEKEND });
+  assert.equal(d.should, true);
+  assert.equal(d.reason, 'better-target');
+  assert.equal(d.target.id, 'soon');
+  assert.ok(d.gap >= 25);
+});
+
+test('caretakerProactiveSwitch：差距不大时不值得付切号代价', () => {
+  const active = acct('active', { primary: 80, weekly: 80, weeklyResetHours: 100 });
+  const other = acct('other', { primary: 80, weekly: 80, weeklyResetHours: 90 });
+  const d = caretakerProactiveSwitch({ accounts: [active, other], activeId: 'active', now: WEEKEND });
+  assert.equal(d.should, false);
+  assert.equal(d.reason, 'not-worth-switching');
+});
+
+test('caretakerProactiveSwitch：cooldown 内不重复切（防半夜反复重启 Codex）', () => {
+  const active = acct('active', { primary: 80, weekly: 80, weeklyResetHours: 200 });
+  const soon = acct('soon', { primary: 80, weekly: 80, weeklyResetHours: 2 });
+  const d = caretakerProactiveSwitch({
+    accounts: [active, soon], activeId: 'active', now: WEEKEND,
+    lastSwitchAt: WEEKEND - 30 * 60000, cooldownMinutes: 120,
+  });
+  assert.equal(d.should, false);
+  assert.equal(d.reason, 'cooldown');
+});
+
+test('caretakerProactiveSwitch：有别的窗口在跑时绝不切', () => {
+  const active = acct('active', { primary: 80, weekly: 80, weeklyResetHours: 200 });
+  const soon = acct('soon', { primary: 80, weekly: 80, weeklyResetHours: 2 });
+  const d = caretakerProactiveSwitch({ accounts: [active, soon], activeId: 'active', now: WEEKEND, busyCount: 1 });
+  assert.equal(d.should, false);
+  assert.equal(d.reason, 'busy-windows');
+});
+
+test('caretakerProactiveSwitch：当前号见底时无视 cooldown 照常救急切', () => {
+  // 当前号 5h 见底 -> canWork=false，应无视 cooldown 立刻切到能干活的号
+  const active = acct('active', { primary: 0, weekly: 80, weeklyResetHours: 200 });
+  const other = acct('other', { primary: 80, weekly: 80, weeklyResetHours: 200 });
+  const d = caretakerProactiveSwitch({
+    accounts: [active, other], activeId: 'active', now: WEEKEND,
+    lastSwitchAt: WEEKEND - 1000, cooldownMinutes: 120,
+  });
+  assert.equal(d.should, true);
+  assert.equal(d.reason, 'active-exhausted');
+  assert.equal(d.target.id, 'other');
+});
+
+test('caretakerProactiveSwitch：重置时间已过（负数小时）视为最紧迫', () => {
+  const active = acct('active', { primary: 80, weekly: 80, weeklyResetHours: 200 });
+  const overdue = acct('overdue', { primary: 80, weekly: 80, weeklyResetHours: -0.5 });
+  const d = caretakerProactiveSwitch({ accounts: [active, overdue], activeId: 'active', now: WEEKEND });
+  assert.equal(d.should, true);
+  assert.equal(d.target.id, 'overdue');
+});
+
+test('server 接线：主动选号已接入托管巡检，开关默认开且带 cooldown', () => {
+  const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
+  assert.match(server, /caretakerProactiveSwitch,/);                       // 已 import
+  assert.match(server, /caretakerProactiveSwitch: true,/);                 // 默认开
+  assert.match(server, /caretakerSwitchCooldownMinutes: 120/);             // 默认 2 小时间隔
+  assert.match(server, /if \(!urgent\.should && config\.caretakerProactiveSwitch !== false\)/); // 只在当前号还能干时主动挑
+  assert.match(server, /caretakerLastSwitchAt = Date\.now\(\)/);           // 切号后记录时间供 cooldown
+  assert.match(server, /lastSwitchAt: Number\(config\.caretakerLastSwitchAt\)/);
 });

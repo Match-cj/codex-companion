@@ -13,11 +13,14 @@ import { finalHtmlPaths, readRelayHtml } from './file-relay.mjs';
 import { observeEarlyQuotaReset } from './quota-reset.mjs';
 import { isQuotaExhaustedText, quotaLeft, quotaLeftText, pickQuotaSwitchTarget, findAccountByName, parseSwitchCommand } from './quota-switch.mjs';
 import { buildQuotaFacts } from './quota-facts.mjs';
-import { notificationRules, notificationEnabled, notificationType, resetReminderLeads, validateNotificationSettings, nextResetReminder, nextWasteReminder, parseExpirySeconds, planExpirySuffix, planExpiryStale, quietHoursMutes, inQuietHours, migrateQuietHours, QUIET_HOURS_DEFAULT_VERSION } from './notification-settings.mjs';
+import { notificationRules, notificationEnabled, notificationType, resetReminderLeads, validateNotificationSettings, nextResetReminder, nextWasteReminder, quotaNoticeAlreadyToday, parseExpirySeconds, planExpirySuffix, planExpiryStale, quietHoursMutes, inQuietHours, migrateQuietHours, QUIET_HOURS_DEFAULT_VERSION } from './notification-settings.mjs';
 import { migrateAutoRedeem, autoRedeemDecision } from './autoredeem.mjs';
-import { ADVANCE_PROMPT, migrateCaretaker, reservedWeeklyPercent, quotaCaretakerDecision, advanceDecision, parseDecisionNotes, decisionRecord, ensureCaretakerStats, accumulateQuotaUsage, bumpCaretakerStat, bumpCaretakerCompleted, formatCaretakerSummary, syncRetryCount, inCaretakerWindow, caretakerActive, caretakerAutoScheduleShouldEnable, caretakerAutoScheduleShouldDisable, caretakerDayKey } from './caretaker.mjs';
+import { ADVANCE_PROMPT, migrateCaretaker, reservedWeeklyPercent, quotaCaretakerDecision, caretakerProactiveSwitch, advanceDecision, parseDecisionNotes, decisionRecord, ensureCaretakerStats, accumulateQuotaUsage, bumpCaretakerStat, bumpCaretakerCompleted, formatCaretakerSummary, syncRetryCount, inCaretakerWindow, caretakerActive, caretakerAutoScheduleShouldEnable, caretakerAutoScheduleShouldDisable, caretakerDayKey } from './caretaker.mjs';
 import { recoverReplyTarget } from './feishu-reply-recovery.mjs';
 import { desktopRetryState, desktopRetryEnabled, desktopTakeoverAllowed, syncDesktopRetryWatcher, startDesktopRetryWatcher, stopDesktopRetryWatcher, setDesktopRetryNotifier } from './desktop-retry.mjs';
+// 托管切号后前台续跑（2026-12-17）：桌面端重开后占着对话写锁，后台 continue 永远
+// 撞 active writer；唯一可靠的是在桌面端自己的输入框发一句推进话术、点它自己的发送。
+import { foregroundAdvanceThread } from './desktop-advance.mjs';
 import { validateWebhooks, activeWebhookTargets, sendWebhooks, kindLabel as webhookKindLabel, friendlyWebhookReason } from './webhook-notify.mjs';
 import { contextWarning, contextRatio, contextStatsFromTokenInfo, formatTokenCount, trimContextLedger } from './context-budget.mjs';
 import { humanError } from './human-error.mjs';
@@ -48,7 +51,7 @@ import { protectCredential, unprotectCredential } from './credential-crypto.mjs'
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.103';
+const APP_VERSION = '1.0.109';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -128,7 +131,10 @@ const defaultConfig = {
   // 用户拍板：手动开 = 立即全天生效；只有勾选「到点自动开启」的夜间托管才按时段自动开关。
   caretakerEnabled: false,           // 手动总开关：默认关，用户手动开立即生效
   caretakerQuotaEnabled: true,       // 5h 见底自动切到还有额度的号（有别的窗口在跑时不切）
+  caretakerProactiveSwitch: true,    // 2026-12-18：当前号还能干、但别的号临近重置更划算时，主动切过去省额度
+  caretakerSwitchCooldownMinutes: 120, // 主动切号最小间隔（分钟），防半夜反复重启 Codex
   caretakerNightPilotEnabled: true,  // 任务完成后自动发下一句推进话术
+  caretakerFrontAdvance: true,       // 托管切号重启桌面端后，自动在前台对话里发推进话术接着跑
   caretakerAutoSchedule: false,      // 到点自动开：勾选后在时段内自动进入托管、出时段自动退出；不勾=完全手动
   caretakerWindowEnabled: true,      // 兼容旧字段：inCaretakerWindow 判断时段仍用它（false=全天）
   caretakerStart: '22:00',           // 北京时间，支持跨午夜
@@ -208,7 +214,10 @@ function publicConfig() {
     caretakerActive: caretakerActive(config),
     caretakerInWindow: inCaretakerWindow(config),
     caretakerQuotaEnabled: config.caretakerQuotaEnabled !== false,
+    caretakerProactiveSwitch: config.caretakerProactiveSwitch !== false,
+    caretakerSwitchCooldownMinutes: Math.max(15, Math.min(480, Number(config.caretakerSwitchCooldownMinutes) || 120)),
     caretakerNightPilotEnabled: config.caretakerNightPilotEnabled !== false,
+    caretakerFrontAdvance: config.caretakerFrontAdvance !== false,
     caretakerAutoSchedule: config.caretakerAutoSchedule === true,
     caretakerWindowEnabled: config.caretakerWindowEnabled !== false,
     caretakerStart: config.caretakerStart || '22:00',
@@ -540,8 +549,9 @@ const pushHistory = (entry) => { ensureHistory(); config.notificationHistory.uns
 const shanghaiDayKey = value => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date(value));
 const sentQuotaNoticeToday = (...needles) => {
   ensureHistory();
-  const today = shanghaiDayKey(Date.now());
-  return config.notificationHistory.some(item => item.sent && item.appName === 'Codex 额度' && shanghaiDayKey(item.at) === today && needles.every(needle => String(item.body || '').includes(needle)));
+  // 2026-12-18 v1.0.109：托管暂存的额度通知（sent=false）以前不算数，导致状态机一抖就
+  // 重复暂存同一条、攒进结束报告刷屏。改成「当天报过就算」，含 sent/deferred/quiet-hours。
+  return quotaNoticeAlreadyToday(config.notificationHistory, needles, shanghaiDayKey);
 };
 const jsonReadErrors = new Map();
 const readJson = async file => {
@@ -1516,12 +1526,33 @@ async function performQuotaSwitch(target, { threadId = '', continueAfter = true 
   // 换号会重启 Codex 引擎，把正在跑的对话一起打断，所以必须等它们结束。
   const busy = [...tasks.values()].filter(task => String(task.id) !== String(threadId) && (task.status === 'running' || task.status === 'waiting_confirmation'));
   if (busy.length) throw Error(`还有 ${busy.length} 个对话在跑，现在换号会打断它们；等它们结束再回复「切换」。`);
-  await switchNativeAccount(String(target.id));
-  await refreshAccounts({ forceNative: true, awaitNative: true }).catch(error => console.error('[quota switch refresh]', humanError(error)));
-  const activeNow = accounts.find(account => account.is_active);
-  if (!activeNow || String(activeNow.id) !== String(target.id)) throw Error('账号切换后校验失败，当前账号没有改变，原账号仍可用。');
-  if (!continueAfter) return { name, continued: false, reason: 'asked-not-to-continue' };
-  return { name, ...await continueOnCurrentAccount(threadId) };
+  // 桌面 Codex 只在启动时读一次 auth.json（见 desktop-client.mjs 注释）。自动切号如果
+  // 只换文件不重启桌面端，后台用新号了、屏幕上的窗口还挂着旧号 → 用户看到「没额度、
+  // 发送键置灰」。浮窗双击切换走 /api/accounts/switch 自带 close+launch，但自动切号
+  // 的三种入口（额度耗尽/飞书切换/托管切号）都汇聚到这里，必须在这里统一重启桌面端。
+  // 用户 2026-12-17 拍板：所有自动切号都重启桌面端——不重启新号在界面上就用不了。
+  // 只在切号前桌面端本来就开着时才重开，避免用户没开 Codex 时被动弹窗。
+  let desktopWasOpen = false;
+  try { desktopWasOpen = await isCodexDesktopRunning(); }
+  catch (error) { console.warn('[quota switch] desktop check failed:', humanError(error)); }
+  if (desktopWasOpen) {
+    console.log('[quota switch] closing desktop Codex before switching auth.json');
+    await closeCodexDesktop();
+  }
+  try {
+    await switchNativeAccount(String(target.id));
+    await refreshAccounts({ forceNative: true, awaitNative: true }).catch(error => console.error('[quota switch refresh]', humanError(error)));
+    const activeNow = accounts.find(account => account.is_active);
+    if (!activeNow || String(activeNow.id) !== String(target.id)) throw Error('账号切换后校验失败，当前账号没有改变，原账号仍可用。');
+    if (!continueAfter) return { name, continued: false, reason: 'asked-not-to-continue' };
+    return { name, ...await continueOnCurrentAccount(threadId) };
+  } finally {
+    // auth.json 已换，无论后面续跑成功与否都要把桌面端开回来加载新号。
+    if (desktopWasOpen) {
+      console.log('[quota switch] relaunching desktop Codex with the new account');
+      launchCodexDesktop();
+    }
+  }
 }
 
 async function handleQuotaExhaustedFailure(task, { detail = '' } = {}) {
@@ -3169,6 +3200,52 @@ async function caretakerOnTaskComplete({ taskId, cwd = '', finalText = '' }) {
   }
 }
 
+// 托管切号后，在桌面端前台把当前对话接着往下推。
+// 为什么必须前台：切号会关掉再重开 Codex 客户端，客户端只在启动时读 auth.json，
+// 所以只有重开后新号才生效；但重开后客户端重新占住那个对话的写锁，后台 continue
+// 一定撞 active writer。唯一能续的就是在桌面端自己的输入框发一句推进话术、点它
+// 自己的发送按钮——这也正是用户 2026-12-17 拍板的「前台发，不算污染上下文」。
+// 全部静默：托管期间不发实时通知，成/败只写日志和存量统计，进结束报告。
+async function advanceCaretakerInForeground() {
+  if (config.caretakerFrontAdvance === false) {
+    console.log('[caretaker front-advance] disabled by config');
+    return { ok: false, reason: 'disabled' };
+  }
+  // 等桌面端重开并加载出输入框（launchCodexDesktop 是异步的）。最多 ~40s。
+  let ready = false;
+  for (let i = 0; i < 20; i++) {
+    try {
+      if (await isCodexDesktopRunning()) { ready = true; break; }
+    } catch { }
+    await new Promise(resolve => setTimeout(resolve, 2000));
+  }
+  if (!ready) {
+    console.warn('[caretaker front-advance] desktop client did not come back in time');
+    return { ok: false, reason: 'desktop-not-back' };
+  }
+  // 脚本自己还会再等窗口里的输入框/发送按钮就绪，这里给足超时。
+  const result = await foregroundAdvanceThread({
+    config,
+    threadKey: canonicalCodexThreadId(config.lastActiveThreadId) || 'foreground',
+    prompt: ADVANCE_PROMPT,
+    desktopOpen: true,
+    onEvent: event => {
+      if (event.type === 'error') console.warn('[caretaker front-advance]', event.message);
+    },
+  });
+  if (result.ok) {
+    console.log('[caretaker front-advance] sent in foreground:', JSON.stringify(result.event));
+  } else {
+    console.warn('[caretaker front-advance] not sent:', result.skipped || advanceFailureText(result.event));
+  }
+  return result;
+}
+
+function advanceFailureText(event) {
+  if (!event) return 'no-result';
+  return String(event.message || event.verified || event.type || 'unknown');
+}
+
 // 15 秒巡检里的额度接力：当前号 5h 见底 + 没有别的窗口在跑 -> 切到有额度的号。
 // 只在没有任务在跑时动手；切号会重启引擎，打断正在跑的对话。
 async function checkCaretakerQuota() {
@@ -3178,12 +3255,24 @@ async function checkCaretakerQuota() {
   const active = accounts.find(account => account.is_active);
   if (!active) return;
   const others = accounts.filter(account => !account.is_active);
-  const decision = quotaCaretakerDecision({
-    active, others, now: Date.now(),
+  const now = Date.now();
+  const common = {
+    active, others, now,
     perWorkday: Number(config.caretakerWeeklyReservePerWorkday ?? 10),
     primaryReserve: Number(config.caretakerPrimaryReserve ?? 30),
     busyCount: activeTaskCount(),
-  });
+  };
+  // 2026-12-18：先按老逻辑判断「当前号是否见底」——见底是救命切，不受 cooldown 限制。
+  const urgent = quotaCaretakerDecision(common);
+  let decision = urgent;
+  // 当前号还能干活时，若主动调度开关开着，再看是否值得为了「临近重置更划算」提前切。
+  if (!urgent.should && config.caretakerProactiveSwitch !== false) {
+    decision = caretakerProactiveSwitch({
+      ...common,
+      lastSwitchAt: Number(config.caretakerLastSwitchAt) || 0,
+      cooldownMinutes: Number(config.caretakerSwitchCooldownMinutes) || 120,
+    });
+  }
   if (!decision.should) return;
   const target = decision.target;
   const key = String(target.id);
@@ -3191,16 +3280,21 @@ async function checkCaretakerQuota() {
   caretakerInFlight.add(`switch:${key}`);
   const name = accountDisplayName(target);
   const activeName = accountDisplayName(active);
+  const proactive = decision.reason !== 'switch' || !urgent.should;
   try {
     await performQuotaSwitch(target, { continueAfter: false });
     bumpCaretaker('switches');
-    notify(`托管：${activeName} 的 5 小时额度用完了，已自动切到 ${name}\n给同事留的额度也守住了（每个工作日留 ${config.caretakerWeeklyReservePerWorkday ?? 10}%）。下一句推进话术会接着发。`, { appName: '托管' }).catch(error => console.error('[caretaker switch notice]', error.message));
-    // 切完号后，把最近那个对话接着往下推。
-    const lastId = canonicalCodexThreadId(config.lastActiveThreadId);
-    if (lastId) {
-      await continueThreadFromFeishu(lastId, [{ type: 'text', text: ADVANCE_PROMPT }], { manual: true, noTakeover: true });
-      rememberActiveThread(lastId);
-    }
+    config.caretakerLastSwitchAt = Date.now();
+    saveConfig().catch(error => console.error('[caretaker switch time save]', error.message));
+    const reasonText = proactive
+      ? `${activeName} 还能用，但 ${name} 的额度快重置了（重置会抹平已用量，现在用更划算），已提前切过去`
+      : `${activeName} 的 5 小时额度用完了，已自动切到 ${name}`;
+    notify(`托管：${reasonText}\n给同事留的额度也守住了（每个工作日留 ${config.caretakerWeeklyReservePerWorkday ?? 10}%）。下一句推进话术会接着发。`, { appName: '托管' }).catch(error => console.error('[caretaker switch notice]', error.message));
+    // 切完号后，把桌面端那个对话接着往下推。
+    // 2026-12-17：桌面端重开会占住对话写锁，后台 continueThreadFromFeishu 必然撞
+    // active writer 失败（这正是「切了号却没继续」的根因）。改成前台推进：等 Codex
+    // 窗口重新加载好，在它自己的输入框写推进话术、点它自己的发送，Codex 就原地续跑。
+    await advanceCaretakerInForeground();
   } catch (error) {
     if (!/DESKTOP_BUSY_SKIP/.test(error?.message || '')) {
       notify(`托管自动切号没成功\n${humanError(error)}\n\n已停下，不会重试以免乱切。`, { appName: '托管' }).catch(() => {});
@@ -4359,6 +4453,9 @@ async function handle(req, res) {
       if(typeof data.feishuMentionOperator==='boolean') config.feishuMentionOperator=data.feishuMentionOperator;
       if(typeof data.autoTakeoverDesktopTransient==='boolean') config.autoTakeoverDesktopTransient=data.autoTakeoverDesktopTransient;
       if(typeof data.desktopRetryAutoClick==='boolean') config.desktopRetryAutoClick=data.desktopRetryAutoClick;
+      if(typeof data.caretakerFrontAdvance==='boolean') config.caretakerFrontAdvance=data.caretakerFrontAdvance;
+      if(typeof data.caretakerProactiveSwitch==='boolean') config.caretakerProactiveSwitch=data.caretakerProactiveSwitch;
+      if(data.caretakerSwitchCooldownMinutes!=null) config.caretakerSwitchCooldownMinutes=Math.max(15,Math.min(480,Number(data.caretakerSwitchCooldownMinutes)||120));
       if(Number.isFinite(Number(data.desktopRetryCooldownSeconds))) config.desktopRetryCooldownSeconds=Math.min(120,Math.max(3,Math.round(Number(data.desktopRetryCooldownSeconds))));
       if(Number.isFinite(Number(data.desktopRetryQuietMinutes))) config.desktopRetryQuietMinutes=Math.min(120,Math.max(1,Math.round(Number(data.desktopRetryQuietMinutes))));
       if(['OK','THUMBSUP','DONE','CHECK'].includes(String(data.feishuContinueEmoji||'').toUpperCase())) config.feishuContinueEmoji=String(data.feishuContinueEmoji).toUpperCase();

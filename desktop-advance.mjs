@@ -1,0 +1,163 @@
+// Foreground desktop advance: after an account switch restarts the Codex
+// desktop client, the client reopens holding the thread write lock, so a
+// background "continue" can never resume it (active-writer conflict). The
+// only reliable resume is to send in the foreground: type the advance prompt
+// into the client's own composer and press its own Send button, so Codex
+// continues itself with a clean context.
+//
+// This module keeps the decision logic as pure functions (unit-testable
+// without Windows UI automation). Only runAdvance() spawns the PowerShell
+// script, mirroring the desktop-retry.mjs structure.
+
+import path from 'node:path';
+import fs from 'node:fs';
+import os from 'node:os';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const sourceDir = path.dirname(fileURLToPath(import.meta.url));
+const scriptPath = path.join(sourceDir, 'Desktop Advance.ps1');
+const PROCESS_PATTERN = 'codex|chatgpt|openai';
+
+// Per-thread cooldown so a noisy switch cycle cannot fire several prompts in
+// one conversation. A foreground send is a real user message; duplicates are
+// far worse than a missed advance.
+const COOLDOWN_MS = 90000;
+const lastAdvanceAt = new Map();
+
+export function desktopAdvanceSupported() {
+  return process.platform === 'win32';
+}
+
+// Whether the foreground advance path should be used at all. Only when the
+// client is actually open: if the user closed Codex there is no composer to
+// type into, and we must not pop a window open just to send.
+export function shouldForegroundAdvance({ config = {}, desktopOpen = false, prompt = '' } = {}) {
+  if (!desktopAdvanceSupported()) return { should: false, reason: 'unsupported' };
+  if (!desktopOpen) return { should: false, reason: 'desktop-closed' };
+  if (!prompt || typeof prompt !== 'string' || !prompt.trim()) return { should: false, reason: 'empty-prompt' };
+  // The caller decides caretaker/timing policy; here we only gate on mechanics.
+  if (config.desktopAdvanceEnabled === false) return { should: false, reason: 'disabled' };
+  return { should: true, reason: 'ok' };
+}
+
+// Decide whether a thread is due for an advance. Key can be a thread id or a
+// window title; unknown threads are always allowed (first advance).
+export function advanceDue(key, now = Date.now(), cooldownMs = COOLDOWN_MS) {
+  const k = String(key || 'default');
+  const last = Number(lastAdvanceAt.get(k) || 0);
+  if (last && now - last < cooldownMs) return false;
+  return true;
+}
+
+export function markAdvanced(key, now = Date.now()) {
+  lastAdvanceAt.set(String(key || 'default'), now);
+  // Bound memory: drop entries older than a day.
+  if (lastAdvanceAt.size > 200) {
+    const cutoff = now - 86400000;
+    for (const [k, at] of lastAdvanceAt) if (at < cutoff) lastAdvanceAt.delete(k);
+  }
+}
+
+export function resetAdvanceState() {
+  lastAdvanceAt.clear();
+}
+
+// Parse one JSON line emitted by the PowerShell script.
+export function parseAdvanceEvent(line) {
+  if (!line) return null;
+  try { return JSON.parse(String(line).trim()); } catch { return null; }
+}
+
+// A send counts as successful only if the script reports a result with
+// success true and the composer cleared ('sent' or 'cleared'). 'sent' is the
+// strong proof (new turn visible); 'cleared' is accepted so a slightly slow UI
+// does not cause a duplicate re-send.
+export function advanceSucceeded(event) {
+  if (!event || event.type !== 'result' || event.success !== true) return false;
+  return event.verified === 'sent' || event.verified === 'cleared';
+}
+
+export function advanceFailureReason(event) {
+  if (!event) return 'no-result';
+  if (event.type === 'error') return String(event.message || 'script-error');
+  if (event.type === 'result' && event.success === true) return '';
+  return String(event.message || event.verified || 'unknown');
+}
+
+function writePromptFile(prompt) {
+  const file = path.join(os.tmpdir(), `cc-advance-${process.pid}-${Date.now()}.txt`);
+  // UTF-8 without BOM: the PowerShell script reads with [Text.Encoding]::UTF8.
+  fs.writeFileSync(file, prompt, { encoding: 'utf8' });
+  return file;
+}
+
+// Spawn the foreground advance script. Resolves with the final 'result' or
+// 'error' event; stdout events are parsed line by line. Times out defensively.
+export function runAdvance({ prompt, targetTitle = '', waitSeconds = 90, onEvent } = {}) {
+  return new Promise(resolve => {
+    if (!desktopAdvanceSupported()) {
+      resolve({ ok: false, event: { type: 'error', message: 'unsupported platform' } });
+      return;
+    }
+    let promptFile = '';
+    try { promptFile = writePromptFile(String(prompt || '')); }
+    catch (error) { resolve({ ok: false, event: { type: 'error', message: `prompt file: ${error.message}` } }); return; }
+
+    let child;
+    try {
+      child = spawn('powershell.exe', [
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath,
+        '-PromptFile', promptFile,
+        '-ProcessPattern', PROCESS_PATTERN,
+        '-WaitSeconds', String(waitSeconds),
+        '-Mode', 'advance',
+        ...(targetTitle ? ['-TargetTitle', String(targetTitle)] : []),
+      ], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      try { fs.unlinkSync(promptFile); } catch { }
+      resolve({ ok: false, event: { type: 'error', message: `spawn: ${error.message}` } });
+      return;
+    }
+
+    let buffer = '';
+    let final = null;
+    let stderr = '';
+    const finish = event => {
+      clearTimeout(timer);
+      try { fs.unlinkSync(promptFile); } catch { }
+      if (!final) final = event || { type: 'error', message: stderr.slice(0, 300) || 'no result event' };
+      resolve({ ok: advanceSucceeded(final), event: final });
+    };
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { }
+      finish({ type: 'error', message: `advance timeout after ${waitSeconds}s` });
+    }, (waitSeconds + 20) * 1000);
+
+    child.stdout.on('data', chunk => {
+      buffer += chunk.toString('utf8');
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        const event = parseAdvanceEvent(line);
+        if (!event) continue;
+        if (typeof onEvent === 'function') { try { onEvent(event); } catch { } }
+        if (event.type === 'result' || event.type === 'error') final = event;
+      }
+    });
+    child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
+    child.on('error', error => finish({ type: 'error', message: `child: ${error.message}` }));
+    child.on('close', () => finish(final));
+  });
+}
+
+// High-level helper used by server.mjs after a quota switch: decides gating,
+// cooldown, sends in the foreground, and marks the thread on success.
+export async function foregroundAdvanceThread({ config = {}, threadKey = '', prompt = '', desktopOpen = false, targetTitle = '', onEvent } = {}) {
+  const gate = shouldForegroundAdvance({ config, desktopOpen, prompt });
+  if (!gate.should) return { ok: false, skipped: gate.reason };
+  if (!advanceDue(threadKey)) return { ok: false, skipped: 'cooldown' };
+  const result = await runAdvance({ prompt, targetTitle, onEvent });
+  if (result.ok) markAdvanced(threadKey);
+  return result;
+}
