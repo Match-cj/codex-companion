@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { observeEarlyQuotaReset } from '../quota-reset.mjs';
+import { weeklyQuotaExhausted } from '../quota-facts.mjs';
 import { notificationEnabled, resetReminderLeads, nextResetReminder, nextWasteReminder, parseExpirySeconds, planExpiryStale } from '../notification-settings.mjs';
 import { classifyQuotaFailure, networkNoticeDecision } from '../network-health.mjs';
 
@@ -37,7 +38,7 @@ function notifier() {
   let clock = now;
   class FakeDate extends Date { static now() { return clock * 1000; } }
   const c = { Date: FakeDate, Map, accounts: [], config: { resetReminderMinutes: 15 }, quotaNotifierState: new Map(), subscriptionNotifierState: new Map(), planExpiryNotifierState: new Map(),
-    observeEarlyQuotaReset, notificationEnabled, resetReminderLeads, nextResetReminder, nextWasteReminder, parseExpirySeconds, planExpiryStale, maybeRefreshStalePlanExpiry: () => {}, accountDisplayName: account => account?.display_name || account?.name || '账号', notices: [], saveConfig: async () => {}, sentQuotaNoticeToday: () => false, dashboardLink: () => '',
+    observeEarlyQuotaReset, weeklyQuotaExhausted, notificationEnabled, resetReminderLeads, nextResetReminder, nextWasteReminder, parseExpirySeconds, planExpiryStale, maybeRefreshStalePlanExpiry: () => {}, accountDisplayName: account => account?.display_name || account?.name || '账号', notices: [], saveConfig: async () => {}, sentQuotaNoticeToday: () => false, dashboardLink: () => '',
     quotaLabel: minutes => minutes === 10080 ? '周额度' : '5 小时额度', notify: async text => { c.notices.push(text); return { ok: true }; },
     // applyNativeUsageMap now also feeds the network-health state machine.
     classifyQuotaFailure, networkNoticeDecision, probeNetwork: async () => ({ state: 'upstream', label: '', hint: '', proxy: '' }),
@@ -49,6 +50,15 @@ function notifier() {
   vm.runInContext(source.slice(source.indexOf('async function checkQuotaNotices('), source.indexOf('function activeQuotaSnapshot(')), c);
   c.tick = value => { clock = value; };
   c.account = (id, used, resetAt, extra = {}) => ({ id, name: '测试账号', usage: { primary_used_percent: used, primary_window_minutes: 10080, primary_resets_at: resetAt, observed_at: clock, ...extra } });
+  // 和截图一致的账号：5 小时额度窗口 300 分钟，周额度可单独配置见底/重置时间。
+  c.fullAccount = (id, { primaryUsed = 50, primaryReset = 600, weeklyUsed = 100, weeklyReset = 2 * 86400 } = {}) => ({
+    id, name: '设计二组',
+    usage: {
+      primary_used_percent: primaryUsed, primary_window_minutes: 300, primary_resets_at: now + primaryReset,
+      secondary_used_percent: weeklyUsed, secondary_window_minutes: 10080, secondary_resets_at: now + weeklyReset,
+      observed_at: now,
+    },
+  });
   return c;
 }
 test('notifier coalesces early resets and ignores cached/error snapshots', async () => {
@@ -77,6 +87,47 @@ test('normal scheduled expiry preserves upcoming reminder only', async () => {
   c.accounts = [c.account('A', 0, now + 604800)];
   await c.checkQuotaNotices();
   assert.equal(c.notices.length, 1);
+});
+
+test('weekly quota exhausted suppresses 5-hour reset and waste notices but still reports weekly exhaustion', async () => {
+  const c = notifier();
+  c.accounts = [c.fullAccount('A')];
+  await c.checkQuotaNotices();
+  // 5 小时额度这条线：即将重置（15 分钟内）和防浪费（剩 50% > 30%）都不该再报。
+  assert.equal(c.notices.some(t => /即将重置/.test(t) && /5 小时额度/.test(t)), false);
+  assert.equal(c.notices.some(t => /快重置了/.test(t)), false);
+  // 周额度见底本身是事实，照常报——用户正是靠这条知道这个号废了。
+  assert.equal(c.notices.some(t => /额度已用尽/.test(t) && /周额度/.test(t)), true);
+});
+
+test('weekly quota about to reset still gets its own reset notice', async () => {
+  const c = notifier();
+  c.accounts = [c.fullAccount('A', { weeklyReset: 600 })];
+  await c.checkQuotaNotices();
+  const soon = c.notices.filter(t => /即将重置/.test(t));
+  assert.equal(soon.length, 1);
+  assert.match(soon[0], /周额度/);
+});
+
+test('weekly quota unknown keeps the 5-hour reminder (no false suppression)', async () => {
+  const c = notifier();
+  const account = c.fullAccount('A', { weeklyUsed: undefined });
+  delete account.usage.secondary_used_percent;
+  c.accounts = [account];
+  await c.checkQuotaNotices();
+  assert.equal(c.notices.some(t => /即将重置/.test(t) && /5 小时额度/.test(t)), true);
+});
+
+test('exact reset timer re-checks weekly exhaustion at fire time', async () => {
+  const c = notifier();
+  c.accounts = [c.fullAccount('A')];
+  await c.fireExactResetReminder({ key: 'A:5 小时额度', timerKey: 'A:5 小时额度:15', label: '5 小时额度', resetKey: 'primary_resets_at', resetAt: now + 600, lead: 15, accountId: 'A' });
+  assert.equal(c.notices.length, 0);
+  // 周额度恢复后同一定时器可以正常发。
+  c.accounts = [c.fullAccount('A', { weeklyUsed: 90 })];
+  await c.fireExactResetReminder({ key: 'A:5 小时额度', timerKey: 'A:5 小时额度:15', label: '5 小时额度', resetKey: 'primary_resets_at', resetAt: now + 600, lead: 15, accountId: 'A' });
+  assert.equal(c.notices.length, 1);
+  assert.match(c.notices[0], /即将重置/);
 });
 
 test('fresh native response replaces startup cached flag, records baseline and notifies early reset once', async () => {

@@ -12,7 +12,7 @@ import { finalImagePaths, relayFinalImages, validateImageRoot } from './image-re
 import { finalHtmlPaths, readRelayHtml } from './file-relay.mjs';
 import { observeEarlyQuotaReset } from './quota-reset.mjs';
 import { isQuotaExhaustedText, quotaLeft, quotaLeftText, pickQuotaSwitchTarget, findAccountByName, parseSwitchCommand } from './quota-switch.mjs';
-import { buildQuotaFacts } from './quota-facts.mjs';
+import { buildQuotaFacts, weeklyQuotaExhausted } from './quota-facts.mjs';
 import { notificationRules, notificationEnabled, notificationType, resetReminderLeads, validateNotificationSettings, nextResetReminder, nextWasteReminder, quotaNoticeAlreadyToday, parseExpirySeconds, planExpirySuffix, planExpiryStale, quietHoursMutes, inQuietHours, migrateQuietHours, QUIET_HOURS_DEFAULT_VERSION } from './notification-settings.mjs';
 import { migrateAutoRedeem, autoRedeemDecision } from './autoredeem.mjs';
 import { ADVANCE_PROMPT, migrateCaretaker, reservedWeeklyPercent, quotaCaretakerDecision, caretakerProactiveSwitch, advanceDecision, parseDecisionNotes, decisionRecord, ensureCaretakerStats, accumulateQuotaUsage, bumpCaretakerStat, bumpCaretakerCompleted, formatCaretakerSummary, syncRetryCount, inCaretakerWindow, caretakerActive, caretakerAutoScheduleShouldEnable, caretakerAutoScheduleShouldDisable, caretakerDayKey } from './caretaker.mjs';
@@ -53,7 +53,7 @@ import { protectCredential, unprotectCredential } from './credential-crypto.mjs'
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.116';
+const APP_VERSION = '1.0.117';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -344,6 +344,9 @@ async function fireExactResetReminder({ key, timerKey, label, resetKey, resetAt,
   resetReminderTimers.delete(timerKey);
   const account = accounts.find(item => String(item.id) === String(accountId));
   if (!account) return;
+  // 周额度已见底：5 小时额度就算准点重置，这个号也照样跑不了。到点再核一次，
+  // 别发「马上就能用了」的空欢喜（定时器排队期间周额度状态可能已经变了）。
+  if (resetKey === 'primary_resets_at' && weeklyQuotaExhausted(account.usage)) return;
   const resetNow = Number(account.usage?.[resetKey]);
   if (!Number.isFinite(resetNow) || Math.abs(resetNow - resetAt) > 120) return; // 周期真的变了，交给轮询
   const remainingMinutes = Math.max(1, Math.ceil((resetNow * 1000 - Date.now()) / 60000));
@@ -2836,6 +2839,9 @@ async function checkQuotaNotices() {
       const used = Number(account.usage?.[usedKey]);
       const resetAt = Number(account.usage?.[resetKey]);
       const key = `${account.id}:${label}`;
+      // 周额度见底时这个号整体就用不了：5 小时额度这条线的「即将重置/防浪费」
+      // 属于空欢喜提醒，压掉；周额度自己的重置提醒（下面 secondary 那条）照常发。
+      const primaryButWeeklyGone = usedKey === 'primary_used_percent' && weeklyQuotaExhausted(account.usage);
       const previous = quotaNotifierState.get(key);
       const state = previous || { state: 'normal', resetSoonNotified: false, resetCycle: resetAt || 0 };
       // Only observe fresh successful readings. Cached snapshots and failed reads
@@ -2869,7 +2875,7 @@ async function checkQuotaNotices() {
       }
       const remainingSeconds = resetAt - nowSeconds;
       // 防浪费提醒：5 小时额度快重置了但还剩很多，用不完就是浪费会员费。每个周期最多提醒一次。
-      if (usedKey === 'primary_used_percent' && notificationEnabled(config, 'quota_waste') && !account.usage?.cached && !account.usage?.error && Number.isFinite(used) && Number.isFinite(resetAt) && resetAt > nowSeconds) {
+      if (usedKey === 'primary_used_percent' && !primaryButWeeklyGone && notificationEnabled(config, 'quota_waste') && !account.usage?.cached && !account.usage?.error && Number.isFinite(used) && Number.isFinite(resetAt) && resetAt > nowSeconds) {
         const remainingPercent = Math.max(0, Math.round(100 - used));
         config.quotaWasteReminderLedger ||= {};
         const fired = nextWasteReminder(config.quotaWasteReminderLedger, key, {
@@ -2883,7 +2889,7 @@ async function checkQuotaNotices() {
           await notify(`Codex 5 小时额度快重置了，还剩不少\n账号：${accountDisplayName(account)}\n剩余：${remainingPercent}% · 约 ${Math.max(1, Math.ceil(remainingSeconds / 60))} 分钟后重置\n\n不用完就浪费了，有重活抓紧安排。`, { appName: 'Codex 额度', notificationType: 'quota_waste' });
         }
       }
-      if(notificationEnabled(config,'quota_reset_soon')) {
+      if(notificationEnabled(config,'quota_reset_soon') && !primaryButWeeklyGone) {
         config.quotaResetReminderLedger ||= {};
         const lead=nextResetReminder(config.quotaResetReminderLedger,key,{resetAt,now:nowSeconds,leads:resetReminderLeads(config),windowMinutes:Number(account.usage?.[windowKey])});
         if(lead!==null) {

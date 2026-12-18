@@ -78,6 +78,13 @@ function slotFacts(usage, prefix, label, windowMinutes, now) {
   };
 }
 
+// 周额度是否已见底（剩余四舍五入为 0%）。周额度一旦见底，这个账号整体就用不了，
+// 此时再提醒「5 小时额度快重置了」是空欢喜——重置了也照样用不了。
+// 读不到周额度返回 false：信息不全时照常提醒，不误伤。
+export function weeklyQuotaExhausted(usage) {
+  return roundRemaining(usage?.secondary_used_percent) === 0;
+}
+
 export function buildQuotaFacts(usage, now = Date.now()) {
   const value = usage || {};
   const primaryMinutes = Number(value.primary_window_minutes) > 0 ? Number(value.primary_window_minutes) : 300;

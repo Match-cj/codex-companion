@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
-  roundRemaining, resetText, countdownText, zeroNote, buildQuotaFacts,
+  roundRemaining, resetText, countdownText, zeroNote, buildQuotaFacts, weeklyQuotaExhausted,
 } from '../quota-facts.mjs';
 import { quotaLeft, pickQuotaSwitchTarget } from '../quota-switch.mjs';
 
@@ -61,6 +61,15 @@ test('zero percent gets a plain fact, not an alarm', () => {
   assert.equal(zeroNote(null, '周额度'), '');
 });
 
+test('weekly exhaustion is judged by the same rounding the widget shows', () => {
+  assert.equal(weeklyQuotaExhausted({ secondary_used_percent: 100 }), true);
+  assert.equal(weeklyQuotaExhausted({ secondary_used_percent: 99.6 }), true); // 四舍五入后剩 0%
+  assert.equal(weeklyQuotaExhausted({ secondary_used_percent: 99.4 }), false); // 客户端显示 1%
+  assert.equal(weeklyQuotaExhausted({ secondary_used_percent: 60 }), false);
+  assert.equal(weeklyQuotaExhausted({}), false); // 读不到不当成见底，避免误伤
+  assert.equal(weeklyQuotaExhausted(null), false);
+});
+
 test('fact bundle carries dates, countdowns, window rules and a zero-percent note', () => {
   const usage = {
     primary_used_percent: 17,
@@ -97,7 +106,7 @@ test('backend computes the facts once and both frontends only render them', () =
   const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
   const widget = fs.readFileSync(new URL('../Quota Widget WPF.ps1', import.meta.url), 'utf8');
   const dashboard = fs.readFileSync(new URL('../dashboard.html', import.meta.url), 'utf8');
-  assert.match(server, /import \{ buildQuotaFacts \} from '\.\/quota-facts\.mjs'/);
+  assert.match(server, /import \{ buildQuotaFacts, weeklyQuotaExhausted \} from '\.\/quota-facts\.mjs'/);
   assert.match(server, /quotaFacts:buildQuotaFacts\(account\.usage,Date\.now\(\)\)/);
   assert.match(widget, /\$a\.quotaFacts\.\$prefix/);
   assert.match(widget, /function Get-QuotaCaption/);
@@ -112,7 +121,7 @@ test('widget, server and package versions stay aligned', () => {
   const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
   const widget = fs.readFileSync(new URL('../Quota Widget WPF.ps1', import.meta.url), 'utf8');
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '1.0.116');
-  assert.match(server, /const APP_VERSION = '1\.0\.116'/);
-  assert.match(widget, /\$script:AppVersion='1\.0\.116'/);
+  assert.equal(pkg.version, '1.0.117');
+  assert.match(server, /const APP_VERSION = '1\.0\.117'/);
+  assert.match(widget, /\$script:AppVersion='1\.0\.117'/);
 });
