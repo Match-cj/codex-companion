@@ -38,6 +38,7 @@ import { warmupDecision, autoWarmupDecision, describeWarmupWindow } from './warm
 import { verifyWarmupWindow, isTransientWarmupError } from './warmup-verify.mjs';
 import { readDeepSeekKey, buildIntentPrompt, buildReviewPrompt, collectEvidence, collectNewFiles, readProjectBrief, extractBriefFact, appendBriefFact, callDeepSeek, formatReport, reviewVerdict, humanSummary, unverifiableCount } from './cross-review.mjs';
 import { updateFailureRecord, updateRetryDecision, updateLogLine, trimUpdateLog, UPDATE_LOG_MAX_BYTES } from './update-diagnostics.mjs';
+import { buildWatchdogLaunch, watchdogStarted } from './restart-guard.mjs';
 import { sweepStaleHomes } from './temp-homes.mjs';
 import { healStartupChain } from './startup-chain.mjs';
 import { classifyQuotaFailure, probeNetwork, networkNoticeDecision, readSystemProxy } from './network-health.mjs';
@@ -52,7 +53,7 @@ import { protectCredential, unprotectCredential } from './credential-crypto.mjs'
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.114';
+const APP_VERSION = '1.0.115';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -5033,21 +5034,64 @@ function validateUpdateManifest(manifest, expectedVersion) {
   return manifest;
 }
 
+// v1.0.115 ROOT-CAUSE FIX: this used to spawn a BARE `powershell.exe` name with
+// stdio:'ignore' and NO 'error' listener. On a managed company PC the name could
+// not be resolved (the "cannot find the file specified" popup), so the watchdog
+// never ran, the error was swallowed, files were already replaced, and the
+// server exited leaving no backend at all. Now: absolute conhost+powershell
+// paths, a real error handler that writes update.log, and a short heartbeat
+// check that rolls back if the watchdog never actually started.
+const watchdogLogPath = path.join(os.tmpdir(), 'CodexCompanion-update-watchdog.log');
+async function watchdogLogText() {
+  try { return await fs.readFile(watchdogLogPath, 'utf8'); } catch { return ''; }
+}
 async function scheduleRestart(stageDir, targetVersion) {
-  // The only sanctioned restart path is the scheduled task: it owns the process
-  // tree, so the new backend survives this one exiting. The watchdog runs from
-  // %TEMP% and rolls the files back if the new version never answers /api/health.
   const watchdog = path.join(sourceDir, 'Update Watchdog.ps1');
-  if (!existsSync(watchdog)) return;
+  if (!existsSync(watchdog)) {
+    await appendUpdateLog('重启失败：找不到 Update Watchdog.ps1', 'ERROR');
+    return false;
+  }
   const copy = path.join(stageDir, 'Update Watchdog.ps1');
   await fs.copyFile(watchdog, copy);
-  const child = spawn('powershell.exe', [
-    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', copy,
-    '-InstallDir', sourceDir,
-    '-TargetVersion', normalizeVersion(targetVersion),
-    '-Port', String(config.port || 17841),
-  ], { detached: true, stdio: 'ignore', windowsHide: true });
-  child.unref();
+  const version = normalizeVersion(targetVersion);
+  const plan = buildWatchdogLaunch({
+    winDir: process.env.WINDIR,
+    stageDir,
+    installDir: sourceDir,
+    targetVersion: version,
+    port: config.port || 17841,
+  });
+  const logBefore = await watchdogLogText();
+  let spawned = false;
+  let childError = '';
+  try {
+    const child = spawn(plan.file, plan.args, { detached: true, stdio: 'ignore', windowsHide: true });
+    child.on('error', (err) => {
+      childError = String(err?.message || err);
+      appendUpdateLog(`看门狗进程启动失败：${childError}`, 'ERROR').catch(() => {});
+    });
+    child.unref();
+    spawned = true;
+    await appendUpdateLog(`看门狗已拉起（绝对路径）：${plan.conhost}`);
+  } catch (error) {
+    await appendUpdateLog(`看门狗启动异常：${humanError(error)}`, 'ERROR');
+    return false;
+  }
+  if (!spawned) return false;
+  // Wait briefly for the watchdog's own first log line. If it never appears,
+  // the process died before doing any work — roll back here so we never leave
+  // "new files, no service". Cap the wait so a healthy watchdog wins quickly.
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    if (childError) return false;
+    if (watchdogStarted(logBefore, await watchdogLogText(), version)) {
+      await appendUpdateLog(`看门狗心跳确认：target=${version}`);
+      return true;
+    }
+  }
+  await appendUpdateLog(`看门狗无心跳（8 秒内未写启动日志）${childError ? '：' + childError : ''}`, 'ERROR');
+  return false;
 }
 
 async function applyUpdate({ retry = false } = {}) {
@@ -5122,7 +5166,19 @@ async function applyUpdate({ retry = false } = {}) {
       files: replaced, appliedAt: new Date().toISOString(),
     }, null, 2), 'utf8');
     await appendUpdateLog(`已替换 ${replaced.length} 个文件，调用重启看门狗`);
-    await scheduleRestart(stage, manifest.version);
+    const watchdogOk = await scheduleRestart(stage, manifest.version);
+    if (!watchdogOk) {
+      // The watchdog never started: reverting the replaced files NOW keeps this
+      // process (still running the old code in memory) and the next boot on a
+      // known-good version, instead of stranding new files with no service.
+      for (const relative of replaced) {
+        const backup = path.join(updateBackupDir, relative);
+        if (existsSync(backup)) await fs.copyFile(backup, path.join(sourceDir, relative)).catch(() => {});
+      }
+      await fs.rm(updateStatePath, { force: true }).catch(() => {});
+      await fs.rm(updateBackupDir, { recursive: true, force: true }).catch(() => {});
+      throw Error('新版本已下载但重启程序未能启动，已自动回滚；原服务未受影响。请查看更新日志。');
+    }
     return { ok: true, restarting: true, from: APP_VERSION, to: manifest.version };
   } catch (error) {
     await recordUpdateFailure(error, {
