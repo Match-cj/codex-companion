@@ -124,3 +124,22 @@ test('server self-heals a stale chain once on startup', () => {
   assert.match(server, /healStartupChain\(\{ sourceDir \}\)/);
   assert.equal(TASK_NAME, 'Codex Companion');
 });
+
+test('update watchdog never stops the 5-minute self-heal task (v1.0.110 regression)', () => {
+  const watchdog = read('Update Watchdog.ps1');
+  // Stopping the scheduled task during an update once disabled self-heal forever
+  // when the matching start failed, leaving a patched app with no backend.
+  // Strip comments first so documentation about the old bug does not trip the check.
+  const codeOnly = watchdog.split('\n').filter(line => !line.trimStart().startsWith('#')).join('\n');
+  assert.doesNotMatch(codeOnly, /Stop-ScheduledTask/);
+  assert.doesNotMatch(codeOnly, /Disable-ScheduledTask/);
+  // It must launch the normal launcher directly instead.
+  assert.match(watchdog, /Start-Process/);
+  assert.match(watchdog, /Start Codex Companion\.ps1/);
+  // Rollback material is only cleared after the new version is confirmed healthy.
+  const successLog = watchdog.indexOf('SUCCESS new version');
+  const clearState = watchdog.indexOf('Remove-Item -LiteralPath $stateFile');
+  assert.ok(successLog >= 0 && clearState > successLog, 'state must be cleared only after health confirmation');
+  // A failed rollback keeps the state for the next server boot to finish.
+  assert.match(watchdog, /state kept for next boot/);
+});
