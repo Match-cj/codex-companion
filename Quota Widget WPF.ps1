@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 Add-Type 'using System; using System.Runtime.InteropServices; public static class CompanionMouse { [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key); [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags); [DllImport("user32.dll", EntryPoint="GetWindowLongW")] public static extern int GetWindowLong(IntPtr hwnd, int index); [DllImport("user32.dll", EntryPoint="SetWindowLongW")] public static extern int SetWindowLong(IntPtr hwnd, int index, int value); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }'
-$script:Port=$Port; $script:AppVersion='1.0.113'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:WarmupJob=$null; $script:WarmupPollTimer=$null; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
+$script:Port=$Port; $script:AppVersion='1.0.114'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:WarmupJob=$null; $script:WarmupPollTimer=$null; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
 # 手动退出标记：写进 %APPDATA%\CodexCompanion，启动器和 5 分钟自愈都看它。
 # 用户主动关掉的东西就不该自己回来；只有显式重新启动（-Resume）才清除。
 $script:DataRoot=Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'CodexCompanion'
@@ -456,7 +456,7 @@ function Update-Companion([switch]$Confirmed){
  $running=@(Get-RunningTasks $script:Status).Count
  $choice=[Windows.MessageBoxResult]::OK
  if(-not$Confirmed){
-  $question=if($running-gt 0){"现在有 $running 个对话在运行，更新会重启软件并中断它们。`n`n确定现在更新到 v$($info.latest) 吗？"}else{"现在更新到 v$($info.latest) 吗？`n`n只下载一个很小的补丁，浮窗大约 10 秒后自动回来；账号和设置都不受影响。"}
+  $question=if($running-gt 0){"现在有 $running 个对话在运行，更新会重启软件并中断它们。`n`n确定现在更新到 v$($info.latest) 吗？"}else{"现在更新到 v$($info.latest) 吗？`n`n补丁只有几百 KB；更新时浮窗会短暂消失，装完自动回来。`n具体快慢取决于下载速度，网络慢时可能要几分钟。`n账号和设置都不受影响。"}
   $choice=[Windows.MessageBox]::Show($question,'更新 Codex Companion',[Windows.MessageBoxButton]::OKCancel,[Windows.MessageBoxImage]::Question)
  }
  if($choice-ne[Windows.MessageBoxResult]::OK){return}
@@ -464,7 +464,7 @@ function Update-Companion([switch]$Confirmed){
  if($null-ne$script:UpdateBadge){$script:UpdateBadge.Visibility='Collapsed'}
  try{
   Close-Detail -Force
-  Show-WidgetNotice "正在更新到 v$($info.latest)，浮窗大约 10 秒后自动回来…" 25
+  Show-WidgetNotice "正在更新到 v$($info.latest)，装完会自动回来（网络慢时可能要几分钟）…" 25
   Invoke-RestMethod "http://127.0.0.1:$script:Port/api/update/apply" -Method Post -ContentType 'application/json' -Body '{}' -TimeoutSec 180|Out-Null
  }catch{
   $script:Updating=$false

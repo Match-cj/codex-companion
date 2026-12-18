@@ -90,7 +90,7 @@ section h2{font-size:16px}
     <div id="notifications"><div class="empty">正在读取通知历史……</div></div>
     <details><summary>最近通知历史（最多 50 条）</summary><div id="notificationHistory"><div class="empty">还没有记录。</div></div></details>
   </details></section>
-  <section data-panel="advanced"><details><summary>高级设置</summary><p class="muted">手机远程控制配置好 Tailscale 后，再填写下面的地址；现在可以留空。</p><input id="publicUrl" class="wide" placeholder="手机可访问的控制台地址（可留空）"><div class="row" style="margin-top:8px"><label>飞书通知组织方式：<select id="feishuThreadMode"><option value="task">按任务创建话题（推荐）</option><option value="flat">每条通知单独发送</option></select></label><label>继续表情：<select id="feishuContinueEmoji"><option value="OK">OK</option><option value="THUMBSUP">👍</option><option value="DONE">完成</option><option value="CHECK">勾选</option></select></label><span class="muted">同一任务后续通知会归到同一话题，并自动隐藏重复的任务/对话 ID。</span></div><button onclick="saveAdvanced()">保存高级设置</button><h3>软件更新</h3><div class="row"><label>更新方式：<select id="updateMode" onchange="saveUpdateMode(this.value)"><option value="auto">自动 · 空闲时自动更新并重启（推荐）</option><option value="notify">仅提示 · 我自己点更新</option></select></label><button class="small" onclick="checkUpdate(true)">检查更新</button><span id="updateModeState" class="muted"></span></div><p class="muted">更新只替换程序文件、不用重装，一般 200 KB 左右。自动模式会在你<b>连续 5 分钟没动键盘鼠标、也没有对话在跑</b>的时候才装，装完自动重启，浮窗约 10 秒回来；账号、设置、历史都不受影响，装坏了会自动回滚到旧版本。想马上更新就点浮窗右上角的 <b>↑</b>。</p></details></section>
+  <section data-panel="advanced"><details><summary>高级设置</summary><p class="muted">手机远程控制配置好 Tailscale 后，再填写下面的地址；现在可以留空。</p><input id="publicUrl" class="wide" placeholder="手机可访问的控制台地址（可留空）"><div class="row" style="margin-top:8px"><label>飞书通知组织方式：<select id="feishuThreadMode"><option value="task">按任务创建话题（推荐）</option><option value="flat">每条通知单独发送</option></select></label><label>继续表情：<select id="feishuContinueEmoji"><option value="OK">OK</option><option value="THUMBSUP">👍</option><option value="DONE">完成</option><option value="CHECK">勾选</option></select></label><span class="muted">同一任务后续通知会归到同一话题，并自动隐藏重复的任务/对话 ID。</span></div><button onclick="saveAdvanced()">保存高级设置</button><h3>软件更新</h3><div class="row"><label>更新方式：<select id="updateMode" onchange="saveUpdateMode(this.value)"><option value="auto">自动 · 空闲时自动更新并重启（推荐）</option><option value="notify">仅提示 · 我自己点更新</option></select></label><button class="small" onclick="checkUpdate(true)">检查更新</button><span id="updateModeState" class="muted"></span></div><p class="muted">更新只替换程序文件、不用重装，补丁一般几百 KB。新版本会在后台提前下载好，点更新后通常几秒到十几秒就重启完成；网络慢时可能要几分钟。自动模式会在你<b>连续 5 分钟没动键盘鼠标、也没有对话在跑</b>的时候才装，装完浮窗短暂消失后自动回来；账号、设置、历史都不受影响，装坏了会自动回滚到旧版本。想马上更新就点浮窗右上角的 <b>↑</b>。</p></details></section>
   <section data-panel="channels"><details><summary>通知渠道（企业微信、钉钉、微信、iPhone、Telegram…）</summary>
 <p class="muted">飞书以外的一次性通知渠道。填地址即可，<b>只发不收</b>：手机上回复「继续 / 停止」仍然靠飞书。同一份通知会同时发到所有启用的渠道。</p>
 <div id="webhookList" class="row" style="flex-direction:column;align-items:stretch;gap:6px"></div>
@@ -348,7 +348,7 @@ section h2{font-size:16px}
   }
   function dismissUpdate(){const el=$('updateBanner');if(el){el.style.display='none';el.innerHTML=''}}
   async function applyUpdate(button){
-    if(!confirm('更新会下载一个小补丁并自动重启软件，浮窗会消失约 10 秒后回来。现在继续吗？'))return;
+    if(!confirm('更新会下载一个小补丁并自动重启软件，浮窗会短暂消失、装完自动回来（网络慢时可能要几分钟）。现在继续吗？'))return;
     if(button){button.disabled=true;button.textContent='更新中…'}
     const result=await api('/api/update/apply',{method:'POST',body:'{}'});
     if(result&&!result.failed){

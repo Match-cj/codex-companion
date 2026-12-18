@@ -45,13 +45,14 @@ import { validNativeVault, createNativeVaultStore } from './native-vault.mjs';
 import { DeviceLoginSession } from './device-login.mjs';
 import { codexLaunch, closeCodexDesktop, codexDesktopPids, isCodexDesktopRunning, launchCodexDesktop, execPowershellShort, isQuotaWidgetRunning, findQuotaWidgetWindow, focusQuotaWidgetWindow, killQuotaWidgetProcesses, openQuotaWidget } from './desktop-client.mjs';
 import { appDir, configPath, configBackupPath, widgetSwitchTracePath, nativeAccountsPath, nativeAccountsBackupPath, switcherAccountsPath, liveAuthPath, widgetScriptPath, widgetLauncherPath, sourceDir } from './app-paths.mjs';
+import { patchCachePath, readVerifiedPatch, writeVerifiedPatch, cleanupPatchCache } from './patch-prefetch.mjs';
 import { decideConfigRecovery } from './config-recovery.mjs';
 import { DEFAULT_FEED as DEFAULT_UPDATE_FEED, MANIFEST_NAME as UPDATE_MANIFEST_NAME, normalizeVersion, summarizeRelease, depsFingerprint, isSafeRelativePath, normalizeUpdateMode, idleUpdateDecision, DEFAULT_IDLE_SECONDS, DEFAULT_UPDATE_MODE } from './update.mjs';
 import { protectCredential, unprotectCredential } from './credential-crypto.mjs';
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.113';
+const APP_VERSION = '1.0.114';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -4700,6 +4701,12 @@ const updateLogPath = path.join(appDir, 'update.log');
 const updateFailurePath = path.join(appDir, 'update-last-error.json');
 let updateLastError = null;
 let updateRetryInFlight = false;
+// 后台预下载补丁：网络慢的机器（公司管控机）点更新时不用再等下载，直接从
+// 校验过的本地缓存进入解压/替换/重启。缓存按版本+SHA 命名，读了再校验，
+// 任何异常都静默回退到正常下载路径，绝不让加速反过来挡住更新。
+const patchCacheDir = path.join(appDir, 'patch-cache');
+let patchPrefetchInFlight = false;
+let lastPatchPrefetchKey = '';
 
 async function appendUpdateLog(message, level = 'INFO') {
   try {
@@ -4909,7 +4916,7 @@ async function maybeAutoApplyUpdate(trigger = 'timer') {
     return;
   }
   console.log(`[update] installing v${summary.latest} while idle`);
-  await notify(`正在自动更新到 v${summary.latest}\n浮窗会重启，大约 10 秒后回来。`, { appName: 'Codex Companion' }).catch(() => {});
+  await notify(`正在自动更新到 v${summary.latest}\n浮窗会短暂消失，装完自动回来（网络慢时可能要几分钟）。`, { appName: 'Codex Companion' }).catch(() => {});
   await applyUpdate().catch(error => console.error('[update] auto install failed', humanError(error)));
 }
 
@@ -4969,6 +4976,42 @@ async function downloadPatchViaFetch(asset) {
   return Buffer.from(await response.arrayBuffer());
 }
 
+// 后台把补丁下好并校验，点更新时即可跳过网络。全程静默：失败只记日志，
+// 不影响当前版本，也不改变用户是否看到更新提示。同一个版本只尝试一次，
+// 避免 45 分钟一轮的检查反复打 GitHub。
+async function prefetchPatchInBackground(summary) {
+  const patch = summary?.patch;
+  if (!patch?.sha256 || !patch.url || !summary.available) return;
+  if (patchPrefetchInFlight) return;
+  const cachePath = patchCachePath(patchCacheDir, summary.latest, patch.sha256);
+  const key = `${summary.latest}:${String(patch.sha256).slice(0, 16)}`;
+  if (key === lastPatchPrefetchKey) {
+    // 已经成功缓存过就不再重下；缓存文件是否仍有效由读取方逐次校验。
+    if (await readVerifiedPatch(cachePath, patch.sha256, patch.size)) return;
+  }
+  patchPrefetchInFlight = true;
+  try {
+    if (await readVerifiedPatch(cachePath, patch.sha256, patch.size)) {
+      lastPatchPrefetchKey = key;
+      return;
+    }
+    await appendUpdateLog(`后台预下载补丁 v${summary.latest}（网络慢时点击更新会更快）`);
+    const bytes = await downloadPatch(patch, `${cachePath}.${process.pid}.tmp`);
+    if (await writeVerifiedPatch(cachePath, bytes, patch.sha256)) {
+      lastPatchPrefetchKey = key;
+      await cleanupPatchCache(patchCacheDir, path.basename(cachePath));
+      await appendUpdateLog(`后台预下载完成并校验通过：v${summary.latest}`);
+    } else {
+      await appendUpdateLog('后台预下载校验未通过，点击更新时会重新下载', 'WARN');
+    }
+  } catch (error) {
+    // 下载失败不是故障：正常点更新仍会按原路径重试所有线路。
+    await appendUpdateLog(`后台预下载未成功（不影响更新）：${humanError(error)}`, 'WARN');
+  } finally {
+    patchPrefetchInFlight = false;
+  }
+}
+
 async function extractZip(zipPath, targetDir) {
   await fs.mkdir(targetDir, { recursive: true });
   // Windows ships Expand-Archive with PowerShell 5.1, so no extra dependency.
@@ -5022,7 +5065,17 @@ async function applyUpdate({ retry = false } = {}) {
     await fs.mkdir(stage, { recursive: true });
     const zipPath = path.join(stage, 'patch.zip');
     stageName = 'download';
-    const actual = await downloadPatch(status.patch, zipPath);
+    const cachePath = patchCachePath(patchCacheDir, status.latest, status.patch.sha256);
+    const cached = await readVerifiedPatch(cachePath, status.patch.sha256, status.patch.size);
+    let actual;
+    if (cached) {
+      // 后台已下好并校验通过：直接落盘，跳过全部网络等待。
+      await fs.writeFile(zipPath, cached);
+      actual = createHash('sha256').update(cached).digest('hex');
+      await appendUpdateLog('命中后台预下载缓存，跳过网络下载');
+    } else {
+      actual = await downloadPatch(status.patch, zipPath);
+    }
     stageName = 'verify';
     if (status.patch.sha256 && actual !== status.patch.sha256) throw Error('更新包校验失败（SHA256 不一致），已停止。');
     await appendUpdateLog('补丁包 SHA256 校验通过');
@@ -5203,6 +5256,10 @@ async function main() {
       try {
         const status = await updateStatusPayload(true);
         await notifyOnceAboutUpdate(status);
+        // 发现新版本就后台预下载补丁，用户点更新时通常无需再等网络。
+        if (status.available && status.canApply) {
+          prefetchPatchInBackground(status).catch(() => {});
+        }
         await maybeAutoApplyUpdate('check');
         // 上次点更新失败（多半是网络抖动）不用人再点一次：隔 10 分钟静默
         // 重试，最多 3 次；每次结果和原因都留在 update.log 里。
