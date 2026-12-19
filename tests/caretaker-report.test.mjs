@@ -17,7 +17,11 @@ test('caretakerNoticeIsLive: decision card, lock, failure, stall and caretaker l
   assert.equal(caretakerNoticeIsLive({ explicit: 'caretaker_start' }), true);
   assert.equal(caretakerNoticeIsLive({ explicit: 'caretaker_stop' }), true);
   assert.equal(caretakerNoticeIsLive({ explicit: 'caretaker_report' }), true);
+  // 批次收口：托管没活了才推一次（v1.0.120），不是每完成一条推。
+  assert.equal(caretakerNoticeIsLive({ explicit: 'caretaker_batch_done' }), true);
+  assert.equal(caretakerNoticeIsLive({ explicit: 'caretaker_batch_stalled' }), true);
   // 其余全部静音：额度、预热、任务开始/完成、接管、上下文…
+  // task_completed 必须静音——用户明确要「整批做完」才通知，逐条完成不推。v1.0.121 误加、v1.0.125 撤销。
   for (const type of ['quota_reset_soon', 'quota_waste', 'quota_exhausted', 'task_started', 'task_completed', 'takeover_start', 'context_pressure', '']) {
     assert.equal(caretakerNoticeIsLive({ type }), false, `${type} should be deferred`);
   }

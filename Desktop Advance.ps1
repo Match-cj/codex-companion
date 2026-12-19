@@ -158,24 +158,42 @@ while ((Get-Date) -lt $deadline) {
       } catch { }
     }
   }
-  if (-not $chosen) { $chosen = $candidates[0] }
+  if (-not $chosen) {
+    if ($TargetTitle) {
+      Emit @{ type = 'error'; message = "target window not open: $TargetTitle" }
+      exit 8
+    }
+    $chosen = $candidates[0]
+  }
   $target = $chosen.window
   $edit = $chosen.edit
   $vpObj = $chosen.vp
 
-  # Find the enabled Send button in the composer row (bottom-right, ~28x28).
+  # Find the enabled Send button relative to the composer input - never by
+  # absolute screen coordinates. The window can be at any Y (observed 560 and
+  # 1290 on different runs), so hard-coded rows silently broke foreground send.
+  # Strategy: anchor on the input's rectangle, look for a small button in the
+  # same bottom row and to its right; prefer an exact name match ("Send").
   $bc = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Button)
   $btns = $target.FindAll($TS::Descendants, $bc)
+  $er = $edit.Current.BoundingRectangle
+  $rowTop = [double]$er.Y
+  $rowBottom = [double]($er.Y + $er.Height + 24)
+  $editRight = [double]($er.X + $er.Width)
   $best = $null; $bestX = -1
   foreach ($b in $btns) {
     try {
       if (-not $b.Current.IsEnabled) { continue }
       $r = $b.Current.BoundingRectangle
+      if ($r.Width -lt 18 -or $r.Width -gt 56 -or $r.Height -lt 18 -or $r.Height -gt 56) { continue }
+      # Same composer row as the input (with a small tolerance below it).
+      if ($r.Y -lt ($rowTop - 16) -or $r.Y -gt $rowBottom) { continue }
+      # To the right of the composer input, or overlapping its right edge.
+      if ($r.X -lt ($editRight - 80)) { continue }
       $bn = [string]$b.Current.Name
       $isSend = ($bn -eq $sendName -or $bn -eq 'Send')
-      $inRow = ($r.Y -ge 560 -and $r.Y -le 640 -and $r.Width -ge 18 -and $r.Width -le 44 -and $r.Height -ge 18 -and $r.Height -le 44)
-      if ($isSend -and $inRow) { $best = $b; $bestX = $r.X; break }
-      if ($inRow -and $r.X -ge 1000 -and $r.X -ge $bestX) { $best = $b; $bestX = $r.X }
+      if ($isSend) { $best = $b; $bestX = $r.X; break }
+      if ($r.X -ge $bestX) { $best = $b; $bestX = $r.X }
     } catch { }
   }
 

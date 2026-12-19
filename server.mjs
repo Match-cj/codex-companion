@@ -15,12 +15,18 @@ import { isQuotaExhaustedText, quotaLeft, quotaLeftText, pickQuotaSwitchTarget, 
 import { buildQuotaFacts, weeklyQuotaExhausted } from './quota-facts.mjs';
 import { notificationRules, notificationEnabled, notificationType, resetReminderLeads, validateNotificationSettings, nextResetReminder, nextWasteReminder, quotaNoticeAlreadyToday, parseExpirySeconds, planExpirySuffix, planExpiryStale, quietHoursMutes, inQuietHours, migrateQuietHours, QUIET_HOURS_DEFAULT_VERSION } from './notification-settings.mjs';
 import { migrateAutoRedeem, autoRedeemDecision } from './autoredeem.mjs';
+import { migrateQuotaResume, registerQuotaResume, clearQuotaResume, quotaResumeDue, quotaResumePathDecision } from './quota-resume.mjs';
+import { migrateCaretakerBatch, quotaFailureNoticeDecision, batchFinishNotice } from './caretaker-batch.mjs';
+import { migrateCaretakerQueueIdle, queueIdleNoticeDecision } from './caretaker-queue-idle.mjs';
 import { ADVANCE_PROMPT, migrateCaretaker, reservedWeeklyPercent, quotaCaretakerDecision, caretakerProactiveSwitch, advanceDecision, parseDecisionNotes, decisionRecord, ensureCaretakerStats, accumulateQuotaUsage, bumpCaretakerStat, bumpCaretakerCompleted, formatCaretakerSummary, syncRetryCount, inCaretakerWindow, caretakerActive, caretakerAutoScheduleShouldEnable, caretakerAutoScheduleShouldDisable, caretakerDayKey } from './caretaker.mjs';
 import { recoverReplyTarget } from './feishu-reply-recovery.mjs';
 import { desktopRetryState, desktopRetryEnabled, desktopTakeoverAllowed, syncDesktopRetryWatcher, startDesktopRetryWatcher, stopDesktopRetryWatcher, setDesktopRetryNotifier } from './desktop-retry.mjs';
 // 托管切号后前台续跑（2026-12-17）：桌面端重开后占着对话写锁，后台 continue 永远
 // 撞 active writer；唯一可靠的是在桌面端自己的输入框发一句推进话术、点它自己的发送。
 import { foregroundAdvanceThread } from './desktop-advance.mjs';
+// 手机 OK 表情 /「继续」短句走前台（2026-12-19 用户拍板）：以前这类纯继续信号
+// 用后台 codex 精确续 threadId，会关用户桌面端塞进后台；改成前台发一句推进话术。
+import { isPhoneContinueSignal, phoneForegroundDecision, PHONE_FOREGROUND_PROMPT, migratePhoneContinueForeground } from './phone-continue.mjs';
 import { validateWebhooks, activeWebhookTargets, sendWebhooks, kindLabel as webhookKindLabel, friendlyWebhookReason } from './webhook-notify.mjs';
 import { contextWarning, contextRatio, contextStatsFromTokenInfo, formatTokenCount, trimContextLedger } from './context-budget.mjs';
 import { humanError } from './human-error.mjs';
@@ -53,7 +59,7 @@ import { protectCredential, unprotectCredential } from './credential-crypto.mjs'
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.117';
+const APP_VERSION = '1.0.125';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -95,6 +101,14 @@ const defaultConfig = {
   resetCreditAutoRedeem: true,
   resetCreditAutoRedeemLeadMinutes: 10,
   autoRedeemDefaultVersion: 0,
+  // 托管：额度用尽中断后，等这个号额度恢复自动接着跑（老配置靠 migrateQuotaResume 迁移开启）。
+  caretakerQuotaResumeEnabled: true,
+  caretakerQuotaResumeForeground: true, // 桌面开着时走前台发、绕开写锁（默认开；关掉回退后台注入）
+  caretakerQuotaResumePending: {},     // threadId -> {accountId,accountName,primaryUsed,weeklyUsed,at}
+  quotaResumeDefaultVersion: 0,
+  // 手机 OK 表情 /「继续」短句：优先前台发推进话术，别把用户桌面塞进后台（老配置靠迁移开启）。
+  phoneContinueForegroundEnabled: true,
+  phoneContinueForegroundDefaultVersion: 0,
   // 防浪费提醒：5 小时额度重置前还剩很多时提醒一次，别让会员费白花。
   wasteReminderLeadMinutes: 30,
   wasteReminderMinPercent: 30,
@@ -144,12 +158,24 @@ const defaultConfig = {
   caretakerWeeklyReservePerWorkday: 10, // 共享号：每个工作日给同事留的周额度%
   caretakerPrimaryReserve: 30,       // 切号目标号至少要留的 5h 额度%
   caretakerMaxIdleRounds: 2,         // 连续几轮没有实质产出就停，防对着重连空烧
+  // 托管批次收口：判定「没活了」时实时通知一次（做完 / 停住分两条），不攒到早上报告。
+  caretakerBatchFinishEnabled: true,
+  caretakerBatchNoticeSent: false,   // 本批是否已通知过；有实质产出后重新武装
+  caretakerBatchDefaultVersion: 0,
+  // 队列跑空收口（2026-12-19 重做）：判据换成客观「进行中/排队任务数」，不再猜回复文字。
+  caretakerQueueIdleEnabled: true,
+  caretakerQueueIdleGraceMs: 45000,  // 连续空多久判定「没活了」；跨过自动推进间隙
+  caretakerQueueIdleDefaultVersion: 0,
+  caretakerQueueIdleSawTask: false,  // 本次托管是否见过任务（内存态，进入托管时重置）
+  caretakerQueueIdleSince: 0,        // 最后一次看到有任务的时间（内存态）
+  caretakerQueueIdleNotified: false, // 本轮空闲是否已通知；有任务进来重新武装
   caretakerDefaultVersion: 0,
   caretakerIdleRounds: {},           // threadId -> 连续空转轮数（落盘，重启不丢）
   caretakerDecisions: [],            // 晨间报告：需拍板 / 需人工的决策记录
   caretakerStats: null,              // 本次托管统计：完成数/切号/额度消耗（按托管日重置）
   caretakerMorningReportDay: '',     // 旧晨报去重字段，保留兼容；报告已改为退出托管时发
-  // 托管静音（2026-12-17）：托管中除决策卡/锁屏外不推飞书，暂存到退出时一次性汇总。
+  // 托管静音（2026-12-17）：托管中除决策卡/锁屏/失败/无进展/批次收口外不推飞书，
+  // 暂存到退出时一次性汇总。task_completed 不实时推——用户要整批做完才通知。
   caretakerDeferredNotices: [],      // [{at,appName,body,notificationType}] 本次托管攒下的通知
   caretakerSessionStart: null,       // 进入托管时的统计快照（statsCounters），用于算本次增量
   caretakerReportSentFor: '',        // 已发报告的托管开始时间，避免重复发
@@ -1331,7 +1357,9 @@ async function handleFeishuMessage(data, { recovered = false } = {}) {
       return;
     }
     if (typeof ensureFeishuTaskTopic === 'function') await ensureFeishuTaskTopic(String(threadId));
-    const task = await continueThreadFromFeishu(String(threadId), input, { manual: true });
+    // 手机纯「继续 / ok」短句优先前台发；带实质内容或前台不可用则回退后台精确续。
+    const phoneTask = await continueFromPhone(String(threadId), input);
+    const task = phoneTask || await continueThreadFromFeishu(String(threadId), input, { manual: true });
     config.feishuBoundThreadId = task.id;
     config.feishuBoundThreadName = String(task.prompt || task.id);
     await saveConfig();
@@ -1355,7 +1383,8 @@ async function handleFeishuMessage(data, { recovered = false } = {}) {
       if (!reacted) await sendFeishuAppText('Codex 正在后台处理；本轮结束后会自动重新打开桌面端。', { replyTo: message.message_id, taskId: task.id });
     } else {
       const sentLabel = msgType === 'image' ? '图片已发送' : isRichTextMessage(msgType) ? '文字和图片已发送' : '已发送';
-      await sendFeishuAppText(`${sentLabel}到原 Codex 对话：${task.prompt || task.id}`, { replyTo: message.message_id, taskId: task.id });
+      const where = task.phoneForegroundSent ? '已在前台 Codex 窗口接着往下跑' : `到原 Codex 对话：${task.prompt || task.id}`;
+      await sendFeishuAppText(task.phoneForegroundSent ? where : `${sentLabel}${where}`, { replyTo: message.message_id, taskId: task.id });
     }
   } catch (error) {
     console.error('[feishu reply]', error.message);
@@ -1411,6 +1440,46 @@ async function resolveFeishuReplyThread(message) {
     }
   }
   return threadId;
+}
+
+// 手机 OK 表情 /「继续」短句：优先在桌面 Codex 前台发一句推进话术，让它原地
+// 接着跑（不关窗口、不塞后台）。拿不准是不是纯继续、桌面没开、前台发送失败，
+// 一律回退到后台 continueThreadFromFeishu 精确续 threadId，绝不丢消息。
+async function continueFromPhone(threadId, input) {
+  const decision = phoneForegroundDecision({
+    enabled: config.phoneContinueForegroundEnabled !== false,
+    isContinueSignal: isPhoneContinueSignal(input),
+  });
+  if (!decision.foreground) return null;
+  try {
+    if (!await isCodexDesktopRunning()) {
+      console.log('[phone continue] desktop closed -> backend chain');
+      return null;
+    }
+    const canonical = canonicalCodexThreadId(threadId);
+    // 用该对话的活动标题当 TargetTitle：脚本匹配不到就报错退出（不会发到别的窗口）。
+    const title = sessionActivities.get(canonical)?.title || sessionActivities.get(String(threadId))?.title || '';
+    const result = await foregroundAdvanceThread({
+      config,
+      threadKey: canonical || String(threadId),
+      prompt: PHONE_FOREGROUND_PROMPT,
+      desktopOpen: true,
+      targetTitle: title,
+      onEvent: event => {
+        if (event.type === 'error') console.warn('[phone continue]', event.message);
+      },
+    });
+    if (!result.ok) {
+      console.warn('[phone continue] foreground not sent:', result.skipped || advanceFailureText(result.event), '-> backend chain');
+      return null;
+    }
+    console.log('[phone continue] sent in foreground:', canonical || threadId);
+    // 返回 task-like 对象，让调用方照常写飞书话题映射 / 回执。
+    return { id: String(threadId), prompt: PHONE_FOREGROUND_PROMPT, phoneForegroundSent: true };
+  } catch (error) {
+    console.warn('[phone continue] error, falling back to backend:', error.message);
+    return null;
+  }
 }
 
 async function continueThreadFromFeishu(threadId, input, { manual = false, noTakeover = false } = {}) {
@@ -1584,6 +1653,21 @@ async function handleQuotaExhaustedFailure(task, { detail = '' } = {}) {
     }
   }
 
+  // 托管：额度用尽且没能切号接力 → 记下这个对话，等该账号额度恢复后自动续跑。
+  // 只在托管 + 开关开启时登记；429 / 排队 / 普通失败不会走到这里，天然不误伤。
+  let resumeRegistered = false;
+  if (caretakerActive(config) && config.caretakerQuotaResumeEnabled !== false && active) {
+    const registered = registerQuotaResume(config.caretakerQuotaResumePending, {
+      threadId: task.id, accountId: active.id, accountName: accountDisplayName(active),
+      primaryUsed: active.usage?.primary_used_percent, weeklyUsed: active.usage?.secondary_used_percent,
+    });
+    if (registered.added || registered.reason === 'already-pending') {
+      config.caretakerQuotaResumePending = registered.pending;
+      if (registered.added) saveConfig().catch(error => console.error('[quota resume register]', error.message));
+      resumeRegistered = true;
+    }
+  }
+
   const hint = target
     ? `建议切到：${accountDisplayName(target)}（${quotaLeftText(target)}）`
     : '现在没有其它账号还剩 5 小时额度，只能等额度重置。';
@@ -1600,6 +1684,18 @@ async function handleQuotaExhaustedFailure(task, { detail = '' } = {}) {
         '回复「自动切换 开启」：以后有可用账号时自动换号。',
         '回复「用重置」：用掉一次免费重置（会先让你确认）',
       ].join('\n');
+  // 托管 + 已登记自动续跑 → 不发这条「额度用尽任务中断」：软件会自动接上，
+  // 半夜推这条只会让人以为任务死了。没登记成功一律照常通知，绝不静默丢。
+  const quotaNoticeDecision = quotaFailureNoticeDecision({
+    caretakerActive: caretakerActive(config),
+    resumeEnabled: config.caretakerQuotaResumeEnabled !== false,
+    isQuotaExhausted: true,
+    resumeRegistered,
+  });
+  if (quotaNoticeDecision.suppress) {
+    console.log('[caretaker] quota-exhausted notice suppressed (auto-resume pending):', task.id);
+    return true;
+  }
   await notify(`Codex 额度用尽，任务中断\n任务：${task.id}\n中断账号：${activeLine}\n${hint}${otherLines ? '\n\n其它账号：\n' + otherLines : ''}\n\n${actions}${detail ? '\n\n原始提示：' + trim(detail, 400) : ''}`, { appName: 'Codex 任务', taskId: task.id, notificationType: 'task_failed' }).catch(error => console.error('[quota exhausted notice]', error.message));
   return true;
 }
@@ -1730,8 +1826,14 @@ async function handleFeishuReaction(data) {
     // second "please wait" message is what made one OK look like two reminders.
     if (now - previous < 45000) return;
     feishuContinueRequests.set(threadId, now);
-    const task = await continueThreadFromFeishu(threadId, [{ type: 'text', text: '继续往下推进' }], { manual: true });
-    await sendFeishuAppText('已收到表情，继续推进这个 Codex 对话。', { replyTo: messageId, taskId: task.id });
+    const input = [{ type: 'text', text: '继续往下推进' }];
+    const phoneTask = await continueFromPhone(threadId, input);
+    const task = phoneTask || await continueThreadFromFeishu(threadId, input, { manual: true });
+    if (task.phoneForegroundSent) {
+      await sendFeishuAppText('已收到表情，已在前台 Codex 窗口接着往下跑。', { replyTo: messageId, taskId: task.id });
+    } else {
+      await sendFeishuAppText('已收到表情，继续推进这个 Codex 对话。', { replyTo: messageId, taskId: task.id });
+    }
     setTimeout(() => { if (feishuContinueRequests.get(threadId) === now) feishuContinueRequests.delete(threadId); }, 45000).unref?.();
   } catch (error) {
     console.error('[feishu reaction command]', error.message);
@@ -2568,7 +2670,8 @@ async function notify(text, opts = {}) {
   }
   const notificationEmoji={quota_early:'🎉',quota_reset_soon:'⏰',quota_exhausted:'🚫',quota_expiry:'⌛',plan_expiry:'💳',quota_waste:'💰',network_down:'🌐',context_pressure:'📊',takeover_start:'🤖',task_retry:'🔁',task_approval:'🙋',task_stalled:'🐌',service_exit:'🛑',task_failed:'❌',task_completed:'✅',task_started:'▶️',windows:'🪟'};
   if(type&&notificationEmoji[type]) text=`${notificationEmoji[type]} ${text}`;
-  // 托管静音（2026-12-17）：托管生效时，除决策卡/锁屏外一律不推飞书，攒进暂存，
+  // 托管静音（2026-12-17）：托管生效时，除决策卡/锁屏/失败/无进展/批次收口/托管生命周期
+  // 外一律不推飞书（见 caretakerNoticeIsLive 白名单），其余攒进暂存，
   // 退出托管时在「本次托管报告」里一次性列出。放在免打扰之前——夜间托管正好落在
   // 免打扰时段，若让免打扰先拦，暂存会是空的，报告就没内容了。
   if(caretakerActive(config) && !caretakerNoticeIsLive({type,explicit:opts.notificationType})) {
@@ -2932,6 +3035,10 @@ function notifyCaretakerStateChange() {
     config.caretakerSessionStart = statsCounters(config.caretakerStats);
     config.caretakerDeferredNotices = [];
     config.caretakerReportSentFor = '';
+    // 队列收口信号重置：新一批从零开始，不继承上一批的「见过任务 / 已通知」状态。
+    config.caretakerQueueIdleSawTask = false;
+    config.caretakerQueueIdleSince = 0;
+    config.caretakerQueueIdleNotified = false;
     saveConfig().catch(error => console.error('[caretaker session start save]', error.message));
     // 只有「到点自动开」进的才算夜间托管；手动开的一律叫托管。
     const scheduled = caretakerAutoOpened === true && inCaretakerWindow(config);
@@ -3173,19 +3280,20 @@ async function caretakerOnTaskComplete({ taskId, cwd = '', finalText = '' }) {
     notify(`托管：本轮有 ${notes.length} 处需要拿主意的，我没叫你，已按推荐方案处理并记进早上报告\n${brief}`, { appName: '托管', taskId: id }).catch(error => console.error('[caretaker decision notice]', error.message));
   }
 
+  // 客观队列信号（2026-12-19 重做）：这次完成是「确实有活」的铁证，重置空闲计时并重新武装收口通知。
+  // 收口判据不再读 finalText 猜文字，改由 15 秒巡检看 publicTaskActivity() 的真实任务数。
+  config.caretakerQueueIdleSawTask = true;
+  config.caretakerQueueIdleSince = Date.now();
+  config.caretakerQueueIdleNotified = false;
+
   const idleRounds = Number(config.caretakerIdleRounds?.[id] || 0);
   const decision = advanceDecision({
     enabled: true, status: 'completed', finalText,
     idleRounds, maxIdleRounds: Number(config.caretakerMaxIdleRounds ?? 2),
     busyCount: activeTaskCount(), quotaOk: true,
   });
-  if (!decision.should) {
-    if (decision.stop) {
-      notify(`托管已暂停自动推进\n对话：${id}\n连续 ${idleRounds} 轮没有实质产出，判断是卡住了。已停下，避免空转浪费额度。剩下的留给你早上处理。`, { appName: '托管', taskId: id }).catch(() => {});
-    }
-    return;
-  }
-  // 空转轮数：有实质产出清零，否则 +1。
+  if (!decision.should) return;
+  // 空转轮数只用于「要不要发下一句」，不再触发收口通知（收口交给客观队列检测）。
   const nextIdle = decision.substantive ? 0 : idleRounds + 1;
   config.caretakerIdleRounds = { ...(config.caretakerIdleRounds || {}), [id]: nextIdle };
   saveConfig().catch(error => console.error('[caretaker idle save]', error.message));
@@ -3206,6 +3314,38 @@ async function caretakerOnTaskComplete({ taskId, cwd = '', finalText = '' }) {
   } finally {
     caretakerInFlight.delete(id);
   }
+}
+
+// 托管队列跑空收口（2026-12-19 重做）：判据是客观「进行中/排队任务数」，不看 Codex 回复文字。
+// 挂在 15 秒巡检上。任务完成会重置 since；只要还有任务在跑/排队（含手动点继续、排队、
+// 自动推进接上的下一句），sawTask=true 且计时不断重置，就不会通知。连续空过 graceMs
+// 才推一条「这一批做完了」，一轮空闲只推一次，直到又有任务进来才重新武装。
+function checkCaretakerQueueIdle() {
+  if (!caretakerActive(config)) return;
+  if (config.caretakerQueueIdleEnabled === false) return;
+  const activeCount = publicTaskActivity().length;
+  const pendingResumeCount = Object.keys(config.caretakerQuotaResumePending || {}).length;
+  if (activeCount > 0 || pendingResumeCount > 0) {
+    // 有任务在跑/排队，或有任务等额度恢复续跑：都算「还没做完」，重置空闲起点并重新武装通知。
+    // 待续跑的 turn 已中断、不在进行中列表，但额度恢复后会自动接上——误报「这一批做完了」是 12-19 用户核对后堵的口子。
+    config.caretakerQueueIdleSawTask = true;
+    config.caretakerQueueIdleSince = Date.now();
+    config.caretakerQueueIdleNotified = false;
+    return;
+  }
+  const decision = queueIdleNoticeDecision({
+    caretakerActive: caretakerActive(config),
+    enabled: config.caretakerQueueIdleEnabled !== false,
+    activeTaskCount: activeCount,
+    pendingResumeCount,
+    sawTask: config.caretakerQueueIdleSawTask === true,
+    idleMs: config.caretakerQueueIdleSince ? Date.now() - config.caretakerQueueIdleSince : 0,
+    graceMs: Number(config.caretakerQueueIdleGraceMs) || 45000,
+    notified: config.caretakerQueueIdleNotified === true,
+  });
+  if (!decision.notify) return;
+  config.caretakerQueueIdleNotified = true;
+  notify('✅ 这一批做完了\n\n托管检测到现在没有正在执行或排队的任务，判断这一批已经处理完。需要的话安排下一批。', { appName: '托管', notificationType: 'caretaker_batch_done' }).catch(error => console.error('[caretaker queue idle notice]', error.message));
 }
 
 // 托管切号后，在桌面端前台把当前对话接着往下推。
@@ -3309,6 +3449,90 @@ async function checkCaretakerQuota() {
     }
   } finally {
     caretakerInFlight.delete(`switch:${key}`);
+  }
+}
+
+// 托管：额度用尽中断的对话，等该账号额度恢复后自动续跑（2026-12-19 用户拍板）。
+// 只处理明确登记过的对话；额度没回来、周额度见底、读数残缺都不动。
+// 续跑走和「任务完成自动推进」同一条链（撞桌面占用就跳过、保留登记下轮再试），
+// 成功后清登记 + 落盘，绝不重复续跑。
+async function checkQuotaResume() {
+  if (!caretakerActive(config) || config.caretakerQuotaResumeEnabled === false) return;
+  if (loginBusy()) return;
+  const pending = config.caretakerQuotaResumePending;
+  const { resumes, expired } = quotaResumeDue(pending, accounts, {
+    now: Date.now(),
+    caretakerActive: caretakerActive(config),
+    enabled: config.caretakerQuotaResumeEnabled !== false,
+  });
+  // 过期登记（>7 天没等到恢复）直接丢弃，避免无限堆积。
+  if (expired.length) {
+    let next = pending;
+    for (const threadId of expired) next = clearQuotaResume(next, threadId).pending;
+    config.caretakerQuotaResumePending = next;
+    saveConfig().catch(error => console.error('[quota resume prune]', error.message));
+  }
+  if (!resumes.length) return;
+  const active = accounts.find(account => account.is_active);
+  // 决定走前台还是后台（只判一次）：桌面开着必撞写锁，走前台；桌面没开才走后台注入。
+  // 2026-12-19 修：原来无条件走后台，撞写锁 DESKTOP_BUSY_SKIP 连试 185 次没成功。
+  const desktopOpen = await isCodexDesktopRunning();
+  const path = quotaResumePathDecision({
+    desktopOpen,
+    foregroundEnabled: config.caretakerQuotaResumeForeground !== false,
+  });
+  for (const entry of resumes) {
+    const id = String(entry.threadId || '');
+    if (!id || caretakerInFlight.has(`resume:${id}`)) continue;
+    // 只在该账号仍是当前号时续跑：中途切过号就别把话术发到别的号的对话里。
+    if (!active || String(active.id) !== String(entry.accountId)) continue;
+    caretakerInFlight.add(`resume:${id}`);
+    try {
+      if (path.path === 'foreground') {
+        // 前台发：在 Codex 自己的输入框打推进话术、点它自己的发送按钮，绕开写锁。
+        // 用该对话的活动标题当 TargetTitle，脚本匹配不到就报错退出，不会发到别的窗口。
+        const canonical = canonicalCodexThreadId(id);
+        const title = sessionActivities.get(canonical)?.title || sessionActivities.get(id)?.title || '';
+        const result = await foregroundAdvanceThread({
+          config,
+          threadKey: canonical || id,
+          prompt: ADVANCE_PROMPT,
+          desktopOpen: true,
+          targetTitle: title,
+          onEvent: event => {
+            if (event.type === 'error') console.warn('[quota resume foreground]', event.message);
+          },
+        });
+        if (!result.ok) {
+          // 没发出去（桌面占用 / 冷却 / 找不到窗口）：保留登记，下一轮巡检再试，不惊动用户。
+          console.log('[quota resume] foreground not sent, keeping pending:', id, result.skipped || advanceFailureText(result.event));
+          continue;
+        }
+        bumpCaretaker('advances');
+        config.caretakerQuotaResumePending = clearQuotaResume(config.caretakerQuotaResumePending, id).pending;
+        saveConfig().catch(error => console.error('[quota resume clear]', error.message));
+        console.log('[quota resume] continued in foreground after quota recovery:', id);
+      } else {
+        // 桌面没开 / 前台被手动关：后台注入（没写锁可撞，原来的路可靠）。
+        await continueThreadFromFeishu(id, [{ type: 'text', text: ADVANCE_PROMPT }], { manual: true, noTakeover: true });
+        bumpCaretaker('advances');
+        config.caretakerQuotaResumePending = clearQuotaResume(config.caretakerQuotaResumePending, id).pending;
+        saveConfig().catch(error => console.error('[quota resume clear]', error.message));
+        console.log('[quota resume] continued via backend after quota recovery:', id);
+      }
+    } catch (error) {
+      // 桌面占用是正常场景：保留登记，下一轮巡检再试，不惊动用户。
+      if (/DESKTOP_BUSY_SKIP/.test(error?.message || '')) {
+        console.log('[quota resume] desktop busy, keeping pending:', id);
+      } else {
+        // 其它失败（对话被删 / 账号登录失效）清掉登记，别每 15 秒重试刷屏。
+        config.caretakerQuotaResumePending = clearQuotaResume(config.caretakerQuotaResumePending, id).pending;
+        saveConfig().catch(e => console.error('[quota resume clear]', e.message));
+        notify(`托管：额度已恢复，但自动继续这个对话没成功\n对话：${id}\n${humanError(error)}\n\n已停下，你可以在 Codex 里手动回复「继续」。`, { appName: '托管' }).catch(() => {});
+      }
+    } finally {
+      caretakerInFlight.delete(`resume:${id}`);
+    }
   }
 }
 
@@ -3747,6 +3971,37 @@ async function processCodexSessionAppend(file) {
       if (!message) {
         if (rawError) {
           const cwd = sessionActivities.get(threadId)?.cwd || '';
+          // 托管 + 额度用尽：先登记「额度恢复自动续跑」，只有登记成功才抑制通知。
+          // 这条路径是桌面会话监控，截图里「Codex 任务失败：You've hit your usage limit」
+          // 就是从这里发的——它没走任务引擎的额度识别，所以以前照发不误。
+          // 绝不静默丢任务：没登记成功（无可用账号 / 开关关）一律照常通知。
+          const quotaGoneHere = isQuotaExhaustedText(rawError);
+          let resumeRegisteredHere = false;
+          if (quotaGoneHere && caretakerActive(config) && config.caretakerQuotaResumeEnabled !== false) {
+            const activeHere = quotaAccountsOverview().active;
+            if (activeHere) {
+              const registeredHere = registerQuotaResume(config.caretakerQuotaResumePending, {
+                threadId: String(threadId), accountId: activeHere.id, accountName: accountDisplayName(activeHere),
+                primaryUsed: activeHere.usage?.primary_used_percent, weeklyUsed: activeHere.usage?.secondary_used_percent,
+              });
+              if (registeredHere.added || registeredHere.reason === 'already-pending') {
+                config.caretakerQuotaResumePending = registeredHere.pending;
+                saveConfig().catch(error => console.error('[quota resume register: session]', error.message));
+                resumeRegisteredHere = true;
+              }
+            }
+          }
+          const noticeDecision = quotaFailureNoticeDecision({
+            caretakerActive: caretakerActive(config),
+            resumeEnabled: config.caretakerQuotaResumeEnabled !== false,
+            isQuotaExhausted: quotaGoneHere,
+            resumeRegistered: resumeRegisteredHere,
+          });
+          if (noticeDecision.suppress) {
+            console.log('[caretaker] quota-exhausted failure notice suppressed (auto-resume pending):', threadId);
+            maybeWarnContextPressure(threadId).catch(error => console.error('[context pressure]', error.message));
+            continue;
+          }
           const body = sessionFailureMessage(threadId, rawError);
           await notifyTurnResult(await completionNotice({ taskId: threadId, status: 'failed', body, cwd }), { taskId: threadId, turnId, finalText: '', imagePaths: [], htmlPaths: [], cwd });
           maybeWarnContextPressure(threadId).catch(error => console.error('[context pressure]', error.message));
@@ -5238,10 +5493,14 @@ async function main() {
   const storedConfig = await loadPersistedConfig();
   const quietMigration = migrateQuietHours(storedConfig);
   const autoRedeemMigration = migrateAutoRedeem(storedConfig);
+  const quotaResumeMigration = migrateQuotaResume(storedConfig);
   const caretakerMigration = migrateCaretaker(storedConfig);
-  config = { ...defaultConfig, ...storedConfig, ...quietMigration, ...autoRedeemMigration, ...caretakerMigration };
+  const phoneForegroundMigration = migratePhoneContinueForeground(storedConfig);
+  const caretakerBatchMigration = migrateCaretakerBatch(storedConfig);
+  const caretakerQueueIdleMigration = migrateCaretakerQueueIdle(storedConfig);
+  config = { ...defaultConfig, ...storedConfig, ...quietMigration, ...autoRedeemMigration, ...quotaResumeMigration, ...caretakerMigration, ...phoneForegroundMigration, ...caretakerBatchMigration, ...caretakerQueueIdleMigration };
   // 旧配置里继承来的关闭状态已升级为默认开启，回写一次让标记落盘；之后用户手动开关都尊重。
-  if (quietMigration.quietHoursEnabled || autoRedeemMigration.resetCreditAutoRedeem || caretakerMigration.caretakerEnabled) saveConfig().catch(() => {});
+  if (quietMigration.quietHoursEnabled || autoRedeemMigration.resetCreditAutoRedeem || quotaResumeMigration.caretakerQuotaResumeEnabled || caretakerMigration.caretakerEnabled || phoneForegroundMigration.phoneContinueForegroundEnabled || caretakerBatchMigration.caretakerBatchFinishEnabled || caretakerQueueIdleMigration.caretakerQueueIdleEnabled) saveConfig().catch(() => {});
   // Before anything else: confirm a finished in-place update, or undo a broken one.
   await recoverUpdateState();
   if (storedConfig.feishuTopicRootSchemaVersion !== 2) {
@@ -5385,6 +5644,8 @@ async function main() {
     checkAutoRedeemCredits().catch(e => console.error('[auto redeem]', e.message));
     // 托管额度接力：5h 见底自动切号；只在无其它窗口在跑时动手，内部有防并发。
     checkCaretakerQuota().catch(e => console.error('[caretaker quota]', e.message));
+    // 托管额度恢复续跑：额度用尽中断的对话，等该号额度回来自动接着跑。
+    checkQuotaResume().catch(e => console.error('[quota resume]', e.message));
     // 自动预热：按间隔检查空闲号，只发一次最小请求；绝不关桌面窗口。
     checkAutoWarmup().catch(e => console.error('[auto warmup]', e.message));
     // 采样本次托管额度消耗 + 同步重试次数（纯内存计算，落盘节流）。
@@ -5395,6 +5656,8 @@ async function main() {
     runCaretakerAutoSchedule();
     // 锁屏即时通知（检测到了立刻发，不等报告）。
     notifyLockChange();
+    // 队列跑空收口：客观看「进行中/排队任务数」，空过静默期才通知一次。
+    checkCaretakerQueueIdle();
     // 托管报告已改为退出托管时发一次（见 sendCaretakerSessionReport），不再定时发早报。
   }, 15000);
   process.on('SIGINT', () => { stopDesktopRetryWatcher(); codex.close(); try { codexSessionWatcher?.close(); } catch {} try { feishuWsClient?.close({ force: true }); } catch {} try { notificationDb?.close(); } catch {} server.close(); process.exit(0); });

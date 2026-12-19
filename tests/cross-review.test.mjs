@@ -10,10 +10,10 @@ import { readFileSync } from 'node:fs';
 
 const server = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
 
-test('version bumped to 1.0.117', () => {
-  assert.match(server, /const APP_VERSION = '1\.0\.117'/);
+test('version bumped to 1.0.125', () => {
+  assert.match(server, /const APP_VERSION = '1\.0\.125'/);
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '1.0.117');
+  assert.equal(pkg.version, '1.0.125');
 });
 
 test('intent prompt forces independent reading before any result exists', () => {
@@ -100,7 +100,9 @@ test('real project: second-brain committed work is actually visible to the revie
   const { execFile } = await import('node:child_process');
   const r = await collectEvidence({ cwd, finalText: '', execFile });
   assert.match(r.commits, /[0-9a-f]{6,} \d{4}-\d{2}-\d{2} /, 'expected hash+date+subject from real git log');
-  assert.match(r.commits, /REPORT-002/, 'expected the real committed REPORT-002 work to show up');
+  // 不绑定具体编号：外部 second-brain 仓库会持续提交新的 REPORT-00x，
+  // 旧的 REPORT-002 会被挤出最近 6 条窗口。只要真实 REPORT 系列提交可见即达成初衷。
+  assert.match(r.commits, /REPORT-00\d/, 'expected real committed REPORT work to show up');
   const p = buildReviewPrompt({ cwd, commits: r.commits, finalText: '' });
   assert.ok(p.includes(r.commits.slice(0, 120)), 'collected commits must reach the review prompt');
 });

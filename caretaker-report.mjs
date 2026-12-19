@@ -4,6 +4,8 @@
 // 长时间无进展(task_stalled)、以及托管自身生命周期；其余（额度、预热、任务
 // 开始/完成、自动接管、上下文…）一律不推，攒进 config.caretakerDeferredNotices，
 // 退出托管时在「本次托管报告」里一次性列出来。
+// ⚠️ task_completed 不在此列：用户明确要「这一批全部做完、托管没活了」才推一次（批次收口 caretaker_batch_done/stalled），
+// 不是每完成一条就推。v1.0.121 曾误加进实时白名单，v1.0.125 撤销。
 // 纯函数，不碰配置、不碰网络；副作用在 server.mjs 接。
 
 // 这些类型即使在托管中也照常推送。
@@ -15,6 +17,8 @@
 const CARETAKER_LIVE_TYPES = new Set([
   'task_approval', 'caretaker_lock', 'task_failed', 'task_stalled',
   'caretaker_start', 'caretaker_stop', 'caretaker_report',
+  // 批次收口：用户明确要「做完就通知，别攒到早上」（2026-12-19）。
+  'caretaker_batch_done', 'caretaker_batch_stalled',
 ]);
 
 // 托管中这条通知是否要照常推送。type = notificationType() 算出来的类型，
