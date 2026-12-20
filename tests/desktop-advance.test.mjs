@@ -84,3 +84,44 @@ test('deep-link wakes the exact thread before foreground send, no title gate', (
   // Title match is a preference, not a hard gate when a single window exists.
   assert.match(ps1, /\$candidates\.Count -gt 1/);
 });
+
+// 2026-12-20: 前台发送全局串行锁。三个触发路径互不相锁，19:12 实测两个脚本
+// 同时抢同一个 Codex 输入框，一个写一个点导致话术残留。这里验证队列严格串行。
+test('foreground sends are serialized through one global queue', async () => {
+  const { enqueueForegroundForTest } = mod;
+  const order = [];
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const first = enqueueForegroundForTest(async () => {
+    order.push('first:start');
+    await sleep(25);
+    order.push('first:end');
+  });
+  const second = enqueueForegroundForTest(async () => {
+    order.push('second:start');
+    order.push('second:end');
+  });
+  await Promise.all([first, second]);
+  assert.deepEqual(order, ['first:start', 'first:end', 'second:start', 'second:end']);
+});
+
+test('a rejected foreground task does not jam the queue', async () => {
+  const { enqueueForegroundForTest } = mod;
+  const order = [];
+  const bad = enqueueForegroundForTest(async () => { order.push('bad'); throw new Error('boom'); });
+  const good = enqueueForegroundForTest(async () => { order.push('good'); });
+  await Promise.allSettled([bad, good]);
+  assert.deepEqual(order, ['bad', 'good']);
+});
+
+test('runAdvance goes through the serialized queue, and script rolls back unsent prompt', () => {
+  const mjs = fs.readFileSync(new URL('../desktop-advance.mjs', import.meta.url), 'utf8');
+  assert.match(mjs, /let foregroundQueue = Promise\.resolve\(\)/);
+  assert.match(mjs, /function enqueueForeground\(task\)/);
+  assert.match(mjs, /export function runAdvance\(args = \{\}\) \{\s*return enqueueForeground\(\(\) => spawnAdvance\(args\)\)/);
+  assert.match(mjs, /foregroundQueue = run\.catch/);
+
+  const ps1 = fs.readFileSync(new URL('../Desktop Advance.ps1', import.meta.url), 'utf8');
+  // Rollback only when verification is 'unknown' and composer still holds exactly our prompt.
+  assert.match(ps1, /\$verified -eq 'unknown' -and \$after -ceq \$prompt/);
+  assert.match(ps1, /\$vpObj\.SetValue\(''\)/);
+});

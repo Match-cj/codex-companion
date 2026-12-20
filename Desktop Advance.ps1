@@ -286,4 +286,11 @@ $hasPrompt = ($prompt.Length -ge 4 -and $joined -like '*' + $prompt.Substring(0,
 if ($cleared -and ($hasThinking -or $hasPrompt)) { $verified = 'sent' }
 elseif ($cleared) { $verified = 'cleared' }
 
+# 2026-12-20 rollback: if the Send click was not accepted by Codex, the prompt
+# stays in the composer. Only clear it when the composer still holds exactly our
+# own prompt, so we never touch user/Codex content. Sent/cleared/changed = leave it.
+if ($verified -eq 'unknown' -and $after -ceq $prompt) {
+  try { $vpObj.SetValue(''); Emit @{ type = 'stage'; stage = 'rolledback' } } catch { Emit @{ type = 'stage'; stage = 'rollback-failed' } }
+}
+
 Emit @{ type = 'result'; success = $true; window = [string]$target.Current.Name; verified = $verified; method = $method; foreground = $fg; scrolled = $scrolled; sentAt = (Get-Date).ToUniversalTime().ToString('o') }

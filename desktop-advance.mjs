@@ -92,9 +92,24 @@ function writePromptFile(prompt) {
   return file;
 }
 
-// Spawn the foreground advance script. Resolves with the final 'result' or
-// 'error' event; stdout events are parsed line by line. Times out defensively.
-export function runAdvance({ prompt, targetTitle = '', wakeThreadId = '', waitSeconds = 90, onEvent } = {}) {
+// 2026-12-20: 全局串行锁。切号前台推进 / 额度恢复续跑 / 任务完成推进三条路径
+// 都会调到这里，过去各用各的 caretakerInFlight key 互不相锁，19:12 实测两个脚本
+// 同时抢同一个 Codex 输入框：一个写话术、一个点发送，结果 verified=unknown、
+// 话术残留在输入框里没发出去。桌面只有一个输入框，任何时刻只允许一个脚本操作，
+// 后来的排进队列等前一个结束，彻底消除并发竞争。
+let foregroundQueue = Promise.resolve();
+function enqueueForeground(task) {
+  const run = foregroundQueue.then(task, task);
+  // 无论成功失败都要让队列继续，避免一次异常卡死后续所有发送。
+  foregroundQueue = run.catch(() => {});
+  return run;
+}
+// 仅供测试：等待当前串行队列清空。
+export function foregroundIdle() { return foregroundQueue; }
+// 仅供测试：往串行队列里塞任务，验证先后顺序。
+export function enqueueForegroundForTest(task) { return enqueueForeground(task); }
+
+function spawnAdvance({ prompt, targetTitle = '', wakeThreadId = '', waitSeconds = 90, onEvent } = {}) {
   return new Promise(resolve => {
     if (!desktopAdvanceSupported()) {
       resolve({ ok: false, event: { type: 'error', message: 'unsupported platform' } });
@@ -150,6 +165,13 @@ export function runAdvance({ prompt, targetTitle = '', wakeThreadId = '', waitSe
     child.on('error', error => finish({ type: 'error', message: `child: ${error.message}` }));
     child.on('close', () => finish(final));
   });
+}
+
+// Spawn the foreground advance script, serialized through a global queue so two
+// triggers never fight over the single Codex composer. Resolves with the final
+// 'result' or 'error' event; stdout events are parsed line by line. Times out defensively.
+export function runAdvance(args = {}) {
+  return enqueueForeground(() => spawnAdvance(args));
 }
 
 // High-level helper used by server.mjs after a quota switch: decides gating,
