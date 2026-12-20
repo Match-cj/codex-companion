@@ -67,3 +67,20 @@ test('server wires foreground advance into caretaker quota switch', () => {
   assert.match(quotaSwitchBlock, /advanceCaretakerInForeground\(\)/);
   assert.doesNotMatch(quotaSwitchBlock, /continueThreadFromFeishu\(lastId/);
 });
+
+test('deep-link wakes the exact thread before foreground send, no title gate', () => {
+  const mjs = fs.readFileSync(new URL('../desktop-advance.mjs', import.meta.url), 'utf8');
+  // wakeThreadId is threaded through both helpers and passed to the script.
+  assert.match(mjs, /export async function foregroundAdvanceThread\(\{[\s\S]{0,300}wakeThreadId = ''/);
+  assert.match(mjs, /runAdvance\(\{[^}]*wakeThreadId/);
+  assert.match(mjs, /'-WakeThreadId', String\(wakeThreadId\)/);
+
+  const ps1 = fs.readFileSync(new URL('../Desktop Advance.ps1', import.meta.url), 'utf8');
+  assert.match(ps1, /\[string\]\$WakeThreadId = ''/);
+  // Wakes the exact conversation via the client's own deep link.
+  assert.match(ps1, /Start-Process "codex:\/\/threads\/\$WakeThreadId"/);
+  // Deep-link mode skips title matching (client title is constant "ChatGPT").
+  assert.match(ps1, /\$TargetTitle -and -not \$WakeThreadId/);
+  // Title match is a preference, not a hard gate when a single window exists.
+  assert.match(ps1, /\$candidates\.Count -gt 1/);
+});

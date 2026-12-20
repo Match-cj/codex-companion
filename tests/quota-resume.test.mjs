@@ -124,13 +124,14 @@ test('server wires quota-resume: import, config, migration, register, watchdog, 
     server.indexOf('async function checkQuotaResume()'),
     server.indexOf('async function checkAutoRedeemCredits'),
   );
-  // 先按桌面是否开着选路；桌面开 → 前台发（带 TargetTitle 定位、用推进话术），失败保留 pending
+  // 先按桌面是否开着选路；桌面开 → 深链唤醒对话 + 前台发（用推进话术），失败保留 pending
   assert.match(resumeBlock, /quotaResumePathDecision\(\{/);
   assert.match(resumeBlock, /await isCodexDesktopRunning\(\)/);
   assert.match(resumeBlock, /path\.path === 'foreground'/);
   assert.match(resumeBlock, /foregroundAdvanceThread\(\{/);
   assert.match(resumeBlock, /prompt: ADVANCE_PROMPT/);
-  assert.match(resumeBlock, /targetTitle: title/);
+  assert.match(resumeBlock, /wakeThreadId: canonical \|\| id/);
+  assert.doesNotMatch(resumeBlock, /targetTitle: title/);
   assert.match(resumeBlock, /foreground not sent, keeping pending/);
   // 桌面没开 / 前台被关 → 后台注入老路
   assert.match(resumeBlock, /await continueThreadFromFeishu\(id, \[\{ type: 'text', text: ADVANCE_PROMPT \}\]/);

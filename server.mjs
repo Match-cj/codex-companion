@@ -16,7 +16,7 @@ import { buildQuotaFacts, weeklyQuotaExhausted } from './quota-facts.mjs';
 import { notificationRules, notificationEnabled, notificationType, resetReminderLeads, validateNotificationSettings, nextResetReminder, nextWasteReminder, quotaNoticeAlreadyToday, parseExpirySeconds, planExpirySuffix, planExpiryStale, quietHoursMutes, inQuietHours, migrateQuietHours, QUIET_HOURS_DEFAULT_VERSION } from './notification-settings.mjs';
 import { migrateAutoRedeem, autoRedeemDecision } from './autoredeem.mjs';
 import { migrateQuotaResume, registerQuotaResume, clearQuotaResume, quotaResumeDue, quotaResumePathDecision } from './quota-resume.mjs';
-import { migrateCaretakerBatch, quotaFailureNoticeDecision, batchFinishNotice } from './caretaker-batch.mjs';
+import { quotaFailureNoticeDecision } from './caretaker-batch.mjs';
 import { migrateCaretakerQueueIdle, queueIdleNoticeDecision } from './caretaker-queue-idle.mjs';
 import { ADVANCE_PROMPT, migrateCaretaker, reservedWeeklyPercent, quotaCaretakerDecision, caretakerProactiveSwitch, advanceDecision, parseDecisionNotes, decisionRecord, ensureCaretakerStats, accumulateQuotaUsage, bumpCaretakerStat, bumpCaretakerCompleted, formatCaretakerSummary, syncRetryCount, inCaretakerWindow, caretakerActive, caretakerAutoScheduleShouldEnable, caretakerAutoScheduleShouldDisable, caretakerDayKey } from './caretaker.mjs';
 import { recoverReplyTarget } from './feishu-reply-recovery.mjs';
@@ -59,7 +59,7 @@ import { protectCredential, unprotectCredential } from './credential-crypto.mjs'
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.125';
+const APP_VERSION = '1.0.127';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -158,10 +158,6 @@ const defaultConfig = {
   caretakerWeeklyReservePerWorkday: 10, // 共享号：每个工作日给同事留的周额度%
   caretakerPrimaryReserve: 30,       // 切号目标号至少要留的 5h 额度%
   caretakerMaxIdleRounds: 2,         // 连续几轮没有实质产出就停，防对着重连空烧
-  // 托管批次收口：判定「没活了」时实时通知一次（做完 / 停住分两条），不攒到早上报告。
-  caretakerBatchFinishEnabled: true,
-  caretakerBatchNoticeSent: false,   // 本批是否已通知过；有实质产出后重新武装
-  caretakerBatchDefaultVersion: 0,
   // 队列跑空收口（2026-12-19 重做）：判据换成客观「进行中/排队任务数」，不再猜回复文字。
   caretakerQueueIdleEnabled: true,
   caretakerQueueIdleGraceMs: 45000,  // 连续空多久判定「没活了」；跨过自动推进间隙
@@ -3489,16 +3485,18 @@ async function checkQuotaResume() {
     caretakerInFlight.add(`resume:${id}`);
     try {
       if (path.path === 'foreground') {
-        // 前台发：在 Codex 自己的输入框打推进话术、点它自己的发送按钮，绕开写锁。
-        // 用该对话的活动标题当 TargetTitle，脚本匹配不到就报错退出，不会发到别的窗口。
+        // 前台发：先用 codex://threads/<id> 深链把该对话唤醒到前台，再在它自己的
+        // 输入框打推进话术、点它自己的发送按钮——全程在桌面客户端内部，不碰后台、
+        // 不关任何窗口。2026-12-20 修：桌面客户端只有一个标题恒为「ChatGPT」的窗口，
+        // 且会话标题会被推进话术污染，靠标题匹配永远找不到对话，卡了一整晚。
+        // 深链由客户端自己切到目标对话，脚本据此不再做标题匹配。
         const canonical = canonicalCodexThreadId(id);
-        const title = sessionActivities.get(canonical)?.title || sessionActivities.get(id)?.title || '';
         const result = await foregroundAdvanceThread({
           config,
           threadKey: canonical || id,
           prompt: ADVANCE_PROMPT,
           desktopOpen: true,
-          targetTitle: title,
+          wakeThreadId: canonical || id,
           onEvent: event => {
             if (event.type === 'error') console.warn('[quota resume foreground]', event.message);
           },
@@ -5496,11 +5494,10 @@ async function main() {
   const quotaResumeMigration = migrateQuotaResume(storedConfig);
   const caretakerMigration = migrateCaretaker(storedConfig);
   const phoneForegroundMigration = migratePhoneContinueForeground(storedConfig);
-  const caretakerBatchMigration = migrateCaretakerBatch(storedConfig);
   const caretakerQueueIdleMigration = migrateCaretakerQueueIdle(storedConfig);
-  config = { ...defaultConfig, ...storedConfig, ...quietMigration, ...autoRedeemMigration, ...quotaResumeMigration, ...caretakerMigration, ...phoneForegroundMigration, ...caretakerBatchMigration, ...caretakerQueueIdleMigration };
+  config = { ...defaultConfig, ...storedConfig, ...quietMigration, ...autoRedeemMigration, ...quotaResumeMigration, ...caretakerMigration, ...phoneForegroundMigration, ...caretakerQueueIdleMigration };
   // 旧配置里继承来的关闭状态已升级为默认开启，回写一次让标记落盘；之后用户手动开关都尊重。
-  if (quietMigration.quietHoursEnabled || autoRedeemMigration.resetCreditAutoRedeem || quotaResumeMigration.caretakerQuotaResumeEnabled || caretakerMigration.caretakerEnabled || phoneForegroundMigration.phoneContinueForegroundEnabled || caretakerBatchMigration.caretakerBatchFinishEnabled || caretakerQueueIdleMigration.caretakerQueueIdleEnabled) saveConfig().catch(() => {});
+  if (quietMigration.quietHoursEnabled || autoRedeemMigration.resetCreditAutoRedeem || quotaResumeMigration.caretakerQuotaResumeEnabled || caretakerMigration.caretakerEnabled || phoneForegroundMigration.phoneContinueForegroundEnabled || caretakerQueueIdleMigration.caretakerQueueIdleEnabled) saveConfig().catch(() => {});
   // Before anything else: confirm a finished in-place update, or undo a broken one.
   await recoverUpdateState();
   if (storedConfig.feishuTopicRootSchemaVersion !== 2) {

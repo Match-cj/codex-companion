@@ -19,6 +19,7 @@
 param(
   [Parameter(Mandatory=$true)][string]$PromptFile = '',
   [string]$TargetTitle = '',
+  [string]$WakeThreadId = '',
   [string]$ProcessPattern = 'codex|chatgpt|openai',
   [int]$WaitSeconds = 90,
   [string]$Mode = 'advance'   # 'advance' = type + send; 'probe' = report state only
@@ -102,11 +103,27 @@ if ($PromptFile -and (Test-Path -LiteralPath $PromptFile)) {
   $prompt = [IO.File]::ReadAllText($PromptFile, [System.Text.Encoding]::UTF8).Trim()
 }
 
-Emit @{ type = 'ready'; mode = $Mode; promptLen = $prompt.Length; target = $TargetTitle }
+Emit @{ type = 'ready'; mode = $Mode; promptLen = $prompt.Length; target = $TargetTitle; wakeThread = $WakeThreadId }
 
 if ($Mode -eq 'advance' -and -not $prompt) {
   Emit @{ type = 'error'; message = 'empty prompt' }
   exit 2
+}
+
+# Wake the exact conversation via the desktop client's own deep link before
+# looking for its window. The client keeps only one top-level window whose
+# title is "ChatGPT" (it does not follow the active conversation), so matching
+# by title is unreliable. codex://threads/<id> makes the client itself bring
+# that thread to the front. When waking, we intentionally skip title matching
+# below: the deep link already selected the target conversation.
+if ($WakeThreadId -match '^[0-9a-fA-F-]{8,}$') {
+  try {
+    Start-Process "codex://threads/$WakeThreadId"
+    Emit @{ type = 'stage'; stage = 'wake'; thread = $WakeThreadId }
+    Start-Sleep -Milliseconds 2500
+  } catch {
+    Emit @{ type = 'stage'; stage = 'wake-failed'; detail = $_.Exception.Message }
+  }
 }
 
 $deadline = (Get-Date).AddSeconds($WaitSeconds)
@@ -145,8 +162,9 @@ while ((Get-Date) -lt $deadline) {
   }
 
   # Prefer a window whose document/title matches the requested target.
+  # Skipped when waking by deep link: the link already selected the thread.
   $chosen = $null
-  if ($TargetTitle) {
+  if ($TargetTitle -and -not $WakeThreadId) {
     foreach ($c in $candidates) {
       try {
         $dc = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Document)
@@ -159,7 +177,10 @@ while ((Get-Date) -lt $deadline) {
     }
   }
   if (-not $chosen) {
-    if ($TargetTitle) {
+    # Title match is a preference, not a gate. The desktop client uses one
+    # window titled "ChatGPT" for all conversations, so a stale/polluted title
+    # must never block a foreground send. Fall back to the single candidate.
+    if ($TargetTitle -and -not $WakeThreadId -and $candidates.Count -gt 1) {
       Emit @{ type = 'error'; message = "target window not open: $TargetTitle" }
       exit 8
     }

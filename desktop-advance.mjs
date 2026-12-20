@@ -94,7 +94,7 @@ function writePromptFile(prompt) {
 
 // Spawn the foreground advance script. Resolves with the final 'result' or
 // 'error' event; stdout events are parsed line by line. Times out defensively.
-export function runAdvance({ prompt, targetTitle = '', waitSeconds = 90, onEvent } = {}) {
+export function runAdvance({ prompt, targetTitle = '', wakeThreadId = '', waitSeconds = 90, onEvent } = {}) {
   return new Promise(resolve => {
     if (!desktopAdvanceSupported()) {
       resolve({ ok: false, event: { type: 'error', message: 'unsupported platform' } });
@@ -113,6 +113,7 @@ export function runAdvance({ prompt, targetTitle = '', waitSeconds = 90, onEvent
         '-WaitSeconds', String(waitSeconds),
         '-Mode', 'advance',
         ...(targetTitle ? ['-TargetTitle', String(targetTitle)] : []),
+        ...(wakeThreadId ? ['-WakeThreadId', String(wakeThreadId)] : []),
       ], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (error) {
       try { fs.unlinkSync(promptFile); } catch { }
@@ -153,11 +154,11 @@ export function runAdvance({ prompt, targetTitle = '', waitSeconds = 90, onEvent
 
 // High-level helper used by server.mjs after a quota switch: decides gating,
 // cooldown, sends in the foreground, and marks the thread on success.
-export async function foregroundAdvanceThread({ config = {}, threadKey = '', prompt = '', desktopOpen = false, targetTitle = '', onEvent } = {}) {
+export async function foregroundAdvanceThread({ config = {}, threadKey = '', prompt = '', desktopOpen = false, targetTitle = '', wakeThreadId = '', onEvent } = {}) {
   const gate = shouldForegroundAdvance({ config, desktopOpen, prompt });
   if (!gate.should) return { ok: false, skipped: gate.reason };
   if (!advanceDue(threadKey)) return { ok: false, skipped: 'cooldown' };
-  const result = await runAdvance({ prompt, targetTitle, onEvent });
+  const result = await runAdvance({ prompt, targetTitle, wakeThreadId, onEvent });
   if (result.ok) markAdvanced(threadKey);
   return result;
 }

@@ -1,3 +1,11 @@
+## [1.0.127] - 2026-12-20
+- **发版前清理死代码**：删除 v1.0.121~123 迭代试错遗留、现已零调用的旧实现——`caretaker-batch.mjs` 里的 `batchFinishNotice`（猜回复文字判断批次 done/stalled）、`DONE_PATTERNS`/`STALLED_PATTERNS`、`migrateCaretakerBatch` 迁移及其 `caretakerBatchFinishEnabled`/`caretakerBatchNoticeSent`/`caretakerBatchDefaultVersion` 字段；server 的对应 import / 默认字段 / 迁移合并一并去除。收口判据自 v1.0.123 起已换成客观任务数（见 `caretaker-queue-idle.mjs`），这些旧代码纯属残留。仍在用的逻辑一律没动：`advanceDecision`/空转轮数（控制自动发下一句）、`quotaFailureNoticeDecision`（两条通知路径）、标题匹配偏好（手机继续前台发送）。新增反向断言守住死代码不回流。功能无变化。
+
+## [1.0.126] - 2026-12-20
+- **修复 v1.0.125 引入的死角：额度恢复后自动续跑仍卡住（前台找不到对话窗口）**。起因——用户 22:04 登记品牌组对话等额度恢复续跑，额度恢复后软件每 15 秒试着续跑，但前台路径靠「对话标题」匹配窗口，而桌面客户端只有一个标题恒为「ChatGPT」的窗口、且会话标题会被推进话术污染成「继续推进项目…」，永远匹配不上——日志里 `target window not open` 刷了一整晚、一次没发成，也不通知用户。跟 v1.0.125 修的写锁问题是两码事。
+- 修法（用户拍板：全程不碰后台、不关窗口）：前台发送前先用桌面客户端自己的深链 `codex://threads/<会话ID>` 把该对话唤醒到前台，再在它自己的输入框发推进话术、点发送。深链由客户端自己切到目标对话，脚本据此不再做标题匹配（标题匹配改为「偏好」而非硬门槛：只有一个候选窗口时直接用，多窗口匹配不上才报错，避免发错）。`Desktop Advance.ps1` 新增 `-WakeThreadId`，`desktop-advance.mjs` 透传，server 额度续跑路径改传会话 ID 而非被污染的标题。已实测：深链确实能把指定对话从别的对话切回来；深链版脚本 `wake`→前台发送 `verified:sent` 全程通过。
+- 可证伪验收：源码断言 mjs 透传 `-WakeThreadId`、ps1 用 `codex://threads/<id>` 深链且深链模式跳过标题匹配、标题匹配非硬门槛；续跑路径传 `wakeThreadId` 且不再用被污染的 `targetTitle`。全量测试与浮窗自检通过后发版。
+
 ## [1.0.125] - 2026-12-19
 - **额度恢复自动续跑改走前台，修好「额度恢复了还是没继续」**：起因——用户 15:42 登记了一个品牌组对话等额度恢复续跑，17:41 额度真恢复了，软件也每 15 秒试着续跑，但**全走后台注入**，被桌面 Codex 持有的写锁（active writer）挡回，累计 `DESKTOP_BUSY_SKIP` 185 次、一次没成功。这跟上次「没登记」是完全不同的两个问题。根因：额度恢复续跑这条路径漏改了——切号续跑 / 手机回复继续都早已改前台，唯独它还走后台老路。现在按用户拍板：桌面开着 → 用 `foregroundAdvanceThread` 在 Codex 自己的输入框发推进话术、点自己的发送按钮（带 TargetTitle 定位，匹配不到就报错不发，不会发错窗口），成功才清登记；桌面没开 / 手动关前台 → 保留后台注入。发不出来就保留登记下轮再试，不惊动用户。新增开关 `caretakerQuotaResumeForeground`（默认开）。
 - 可证伪验收：纯函数 `quotaResumePathDecision` 三分支（桌面开→前台、桌面关→后台、手动关→后台）；server 源码断言续跑函数按桌面状态选路、前台路径带 ADVANCE_PROMPT + TargetTitle、失败保留 pending、后台老路仍在。全量测试与浮窗自检通过后发版。
