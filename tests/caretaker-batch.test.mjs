@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+﻿import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { quotaFailureNoticeDecision } from '../caretaker-batch.mjs';
@@ -52,7 +52,7 @@ test('server wires quota-failure suppression into both notification paths', () =
   );
   assert.match(quotaBlock, /quotaFailureNoticeDecision/);
   // 批次收口判据已从「猜文字」改为「看真实任务数」，见 caretaker-queue-idle.test.mjs；
-  // 旧的 batchFinishNotice 猜文字实现已在 v1.0.127 彻底删除，上面有 doesNotMatch 反向断言守住。
+  // 旧的 batchFinishNotice 猜文字实现已在 v1.0.128 彻底删除，上面有 doesNotMatch 反向断言守住。
 });
 
 test('caretaker-report whitelists queue-idle finish notice so it is not deferred', () => {
@@ -62,9 +62,9 @@ test('caretaker-report whitelists queue-idle finish notice so it is not deferred
 
 test('version bumped', () => {
   const server = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
-  assert.match(server, /const APP_VERSION = '1\.0\.127'/);
+  assert.match(server, /const APP_VERSION = '1\.0\.128'/);
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '1.0.127');
+  assert.equal(pkg.version, '1.0.128');
   const widget = readFileSync(new URL('../Quota Widget WPF.ps1', import.meta.url), 'utf8');
-  assert.match(widget, /\$script:AppVersion='1\.0\.127'/);
+  assert.match(widget, /\$script:AppVersion='1\.0\.128'/);
 });

@@ -1,4 +1,4 @@
-import test from 'node:test';
+﻿import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -50,7 +50,7 @@ test('versions stay aligned across server, widget and package', () => {
   const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
   const widget = fs.readFileSync(new URL('../Quota Widget WPF.ps1', import.meta.url), 'utf8');
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '1.0.127');
-  assert.match(server, /const APP_VERSION = '1\.0\.127'/);
-  assert.match(widget, /\$script:AppVersion='1\.0\.127'/);
+  assert.equal(pkg.version, '1.0.128');
+  assert.match(server, /const APP_VERSION = '1\.0\.128'/);
+  assert.match(widget, /\$script:AppVersion='1\.0\.128'/);
 });

@@ -26,6 +26,16 @@ export const ADVANCE_PROMPT = [
 
 export const CARETAKER_DEFAULT_VERSION = 2;
 
+// 2026-12-20 用户拍板：任务完成自动推进默认关。以前托管开着就会「做完一句立刻发下一句」，
+// 用户想先验收当前任务再决定下一步，所以新默认=关；真要连推时右键菜单自己打开。
+// 一次性版本标记：把老配置里继承来的 true 切成 false 并打标，之后尊重用户手动开关。
+export const TASK_ADVANCE_DEFAULT_VERSION = 1;
+export function migrateTaskAdvanceDefault(storedConfig) {
+  const stored = storedConfig && typeof storedConfig === 'object' ? storedConfig : {};
+  if (stored.taskAdvanceDefaultVersion === TASK_ADVANCE_DEFAULT_VERSION) return {};
+  return { caretakerNightPilotEnabled: false, taskAdvanceDefaultVersion: TASK_ADVANCE_DEFAULT_VERSION };
+}
+
 // 2026-12-14 用户拍板改为「默认关闭、手动开启」：托管会抢鼠标、置顶、强制关掉桌面
 // Codex（完成任务就推进下一句时撞到桌面占用就 kill 重开），白天用电脑时很烦。
 // 不再强制给老配置打开——之前 v1 迁移强制打开是错的，这里升到 v2 只打标，

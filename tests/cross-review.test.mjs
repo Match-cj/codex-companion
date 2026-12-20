@@ -1,4 +1,4 @@
-import test from 'node:test';
+﻿import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildIntentPrompt, buildReviewPrompt, collectEvidence, collectNewFiles,
@@ -10,10 +10,10 @@ import { readFileSync } from 'node:fs';
 
 const server = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
 
-test('version bumped to 1.0.127', () => {
-  assert.match(server, /const APP_VERSION = '1\.0\.127'/);
+test('version bumped to 1.0.128', () => {
+  assert.match(server, /const APP_VERSION = '1\.0\.128'/);
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '1.0.127');
+  assert.equal(pkg.version, '1.0.128');
 });
 
 test('intent prompt forces independent reading before any result exists', () => {

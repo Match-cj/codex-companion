@@ -1,3 +1,9 @@
+## [1.0.128] - 2026-12-20
+- **右键新增「托管」子菜单，三个开关不用进完整页面就能切**：托盘右键 →「托管」含三项，各自带勾选状态（从 /api/status 读）、点一下走 /api/notifications/settings 即切——①托管总开关（一键开/关整个托管，保留原来的开启确认弹窗）②任务完成自动推进 ③额度恢复续跑。原来的平铺「托管（立即生效）」收进这个子菜单。
+- **按用户拍板改默认：任务完成自动推进默认关，额度恢复续跑默认开**。起因——用户分清了两种"自动继续"：平时做完一项要停下来自己测试、测试完再给命令；只有额度中断的活才需要恢复后自动接上。任务完成推进 `caretakerNightPilotEnabled` 从默认 true 改成 false，并加一次性迁移 `migrateTaskAdvanceDefault`（老配置 true 切成 false、打标 `taskAdvanceDefaultVersion=1`，之后尊重手动切换）。额度恢复续跑 `caretakerQuotaResumeEnabled` 保持默认开，但原来右键接口白名单里没有它、publicConfig/GET settings 也没暴露——右键读不到也切不了，这次补齐。
+- 说明：这是**默认值与入口**的改动，不碰推进逻辑本身。任务完成推进关掉后，托管仍管切号与额度接力；只有想让它连着推时右键勾上「任务完成自动推进」，用完再勾掉。19:32 那类"继续推进"话术是额度恢复续跑发的（默认开），不是任务完成推进——任务完成后推的是「这一批做完了」，两者独立。
+- 可证伪验收：纯函数测试覆盖迁移（老 true→false + 打标 + 尊重手动）、接口白名单、菜单三项结构、BOM；server 源码断言默认值与迁移合并。全量 488 项测试与浮窗自检通过后发版。
+
 ## [1.0.127] - 2026-12-20
 - **发版前清理死代码**：删除 v1.0.121~123 迭代试错遗留、现已零调用的旧实现——`caretaker-batch.mjs` 里的 `batchFinishNotice`（猜回复文字判断批次 done/stalled）、`DONE_PATTERNS`/`STALLED_PATTERNS`、`migrateCaretakerBatch` 迁移及其 `caretakerBatchFinishEnabled`/`caretakerBatchNoticeSent`/`caretakerBatchDefaultVersion` 字段；server 的对应 import / 默认字段 / 迁移合并一并去除。收口判据自 v1.0.123 起已换成客观任务数（见 `caretaker-queue-idle.mjs`），这些旧代码纯属残留。仍在用的逻辑一律没动：`advanceDecision`/空转轮数（控制自动发下一句）、`quotaFailureNoticeDecision`（两条通知路径）、标题匹配偏好（手机继续前台发送）。新增反向断言守住死代码不回流。功能无变化。
 

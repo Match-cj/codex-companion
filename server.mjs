@@ -1,4 +1,4 @@
-import http from 'node:http';
+﻿import http from 'node:http';
 import fs from 'node:fs/promises';
 import { existsSync, mkdirSync, writeFileSync, watch as watchFs } from 'node:fs';
 import path from 'node:path';
@@ -18,7 +18,7 @@ import { migrateAutoRedeem, autoRedeemDecision } from './autoredeem.mjs';
 import { migrateQuotaResume, registerQuotaResume, clearQuotaResume, quotaResumeDue, quotaResumePathDecision } from './quota-resume.mjs';
 import { quotaFailureNoticeDecision } from './caretaker-batch.mjs';
 import { migrateCaretakerQueueIdle, queueIdleNoticeDecision } from './caretaker-queue-idle.mjs';
-import { ADVANCE_PROMPT, migrateCaretaker, reservedWeeklyPercent, quotaCaretakerDecision, caretakerProactiveSwitch, advanceDecision, parseDecisionNotes, decisionRecord, ensureCaretakerStats, accumulateQuotaUsage, bumpCaretakerStat, bumpCaretakerCompleted, formatCaretakerSummary, syncRetryCount, inCaretakerWindow, caretakerActive, caretakerAutoScheduleShouldEnable, caretakerAutoScheduleShouldDisable, caretakerDayKey } from './caretaker.mjs';
+import { ADVANCE_PROMPT, migrateCaretaker, migrateTaskAdvanceDefault, reservedWeeklyPercent, quotaCaretakerDecision, caretakerProactiveSwitch, advanceDecision, parseDecisionNotes, decisionRecord, ensureCaretakerStats, accumulateQuotaUsage, bumpCaretakerStat, bumpCaretakerCompleted, formatCaretakerSummary, syncRetryCount, inCaretakerWindow, caretakerActive, caretakerAutoScheduleShouldEnable, caretakerAutoScheduleShouldDisable, caretakerDayKey } from './caretaker.mjs';
 import { recoverReplyTarget } from './feishu-reply-recovery.mjs';
 import { desktopRetryState, desktopRetryEnabled, desktopTakeoverAllowed, syncDesktopRetryWatcher, startDesktopRetryWatcher, stopDesktopRetryWatcher, setDesktopRetryNotifier } from './desktop-retry.mjs';
 // 托管切号后前台续跑（2026-12-17）：桌面端重开后占着对话写锁，后台 continue 永远
@@ -59,7 +59,7 @@ import { protectCredential, unprotectCredential } from './credential-crypto.mjs'
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.127';
+const APP_VERSION = '1.0.128';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -149,7 +149,8 @@ const defaultConfig = {
   caretakerQuotaEnabled: true,       // 5h 见底自动切到还有额度的号（有别的窗口在跑时不切）
   caretakerProactiveSwitch: true,    // 2026-12-18：当前号还能干、但别的号临近重置更划算时，主动切过去省额度
   caretakerSwitchCooldownMinutes: 120, // 主动切号最小间隔（分钟），防半夜反复重启 Codex
-  caretakerNightPilotEnabled: true,  // 任务完成后自动发下一句推进话术
+  caretakerNightPilotEnabled: false, // 任务完成后自动发下一句推进话术（2026-12-20 默认关，老配置靠 migrateTaskAdvanceDefault 迁移；要连推时右键菜单开）
+  taskAdvanceDefaultVersion: 0,      // 一次性迁移标记：老配置切成默认关，之后尊重手动
   caretakerFrontAdvance: true,       // 托管切号重启桌面端后，自动在前台对话里发推进话术接着跑
   caretakerAutoSchedule: false,      // 到点自动开：勾选后在时段内自动进入托管、出时段自动退出；不勾=完全手动
   caretakerWindowEnabled: true,      // 兼容旧字段：inCaretakerWindow 判断时段仍用它（false=全天）
@@ -238,6 +239,7 @@ function publicConfig() {
     caretakerActive: caretakerActive(config),
     caretakerInWindow: inCaretakerWindow(config),
     caretakerQuotaEnabled: config.caretakerQuotaEnabled !== false,
+    caretakerQuotaResumeEnabled: config.caretakerQuotaResumeEnabled !== false,
     caretakerProactiveSwitch: config.caretakerProactiveSwitch !== false,
     caretakerSwitchCooldownMinutes: Math.max(15, Math.min(480, Number(config.caretakerSwitchCooldownMinutes) || 120)),
     caretakerNightPilotEnabled: config.caretakerNightPilotEnabled !== false,
@@ -4692,7 +4694,7 @@ async function handle(req, res) {
       await saveConfig(); return send(res,200,{ok:true});
     }
     if (req.method==='GET'&&u.pathname==='/api/notifications/settings') {
-      return send(res,200,{rules:notificationRules.map(rule=>({...rule,enabled:notificationEnabled(config,rule.id)})),resetReminderLeadMinutes:resetReminderLeads(config),stallMinutes:Number(config.stallMinutes)||3,wasteReminderLeadMinutes:Number(config.wasteReminderLeadMinutes)||30,wasteReminderMinPercent:Number(config.wasteReminderMinPercent)||30,resetCreditAutoRedeem:config.resetCreditAutoRedeem===true,resetCreditAutoRedeemLeadMinutes:Number(config.resetCreditAutoRedeemLeadMinutes)||10,quietHoursEnabled:!!config.quietHoursEnabled,quietHoursStart:config.quietHoursStart||'22:00',quietHoursEnd:config.quietHoursEnd||'08:00',quietHoursActive:!!inQuietHours(config),caretakerEnabled:config.caretakerEnabled===true,caretakerActive:caretakerActive(config),caretakerInWindow:inCaretakerWindow(config),caretakerQuotaEnabled:config.caretakerQuotaEnabled!==false,caretakerNightPilotEnabled:config.caretakerNightPilotEnabled!==false,caretakerAutoSchedule:config.caretakerAutoSchedule===true,caretakerWindowEnabled:config.caretakerWindowEnabled!==false,caretakerStart:config.caretakerStart||'22:00',caretakerEnd:config.caretakerEnd||'08:00',caretakerWeeklyReservePerWorkday:Number(config.caretakerWeeklyReservePerWorkday??10),caretakerPrimaryReserve:Number(config.caretakerPrimaryReserve??30),caretakerMaxIdleRounds:Number(config.caretakerMaxIdleRounds??2),autoWarmupEnabled:config.autoWarmupEnabled===true,autoWarmupIntervalMinutes:Number(config.autoWarmupIntervalMinutes)||30,caretakerDecisions:Array.isArray(config.caretakerDecisions)?config.caretakerDecisions.slice(0,30):[],caretakerStats:config.caretakerStats&&typeof config.caretakerStats==='object'?config.caretakerStats:null,caretakerSummary:formatCaretakerSummary(config.caretakerStats, Date.now(), desktopRetryState()),desktopRetry:desktopRetryState()});
+      return send(res,200,{rules:notificationRules.map(rule=>({...rule,enabled:notificationEnabled(config,rule.id)})),resetReminderLeadMinutes:resetReminderLeads(config),stallMinutes:Number(config.stallMinutes)||3,wasteReminderLeadMinutes:Number(config.wasteReminderLeadMinutes)||30,wasteReminderMinPercent:Number(config.wasteReminderMinPercent)||30,resetCreditAutoRedeem:config.resetCreditAutoRedeem===true,resetCreditAutoRedeemLeadMinutes:Number(config.resetCreditAutoRedeemLeadMinutes)||10,quietHoursEnabled:!!config.quietHoursEnabled,quietHoursStart:config.quietHoursStart||'22:00',quietHoursEnd:config.quietHoursEnd||'08:00',quietHoursActive:!!inQuietHours(config),caretakerEnabled:config.caretakerEnabled===true,caretakerActive:caretakerActive(config),caretakerInWindow:inCaretakerWindow(config),caretakerQuotaEnabled:config.caretakerQuotaEnabled!==false,caretakerQuotaResumeEnabled:config.caretakerQuotaResumeEnabled!==false,caretakerNightPilotEnabled:config.caretakerNightPilotEnabled!==false,caretakerAutoSchedule:config.caretakerAutoSchedule===true,caretakerWindowEnabled:config.caretakerWindowEnabled!==false,caretakerStart:config.caretakerStart||'22:00',caretakerEnd:config.caretakerEnd||'08:00',caretakerWeeklyReservePerWorkday:Number(config.caretakerWeeklyReservePerWorkday??10),caretakerPrimaryReserve:Number(config.caretakerPrimaryReserve??30),caretakerMaxIdleRounds:Number(config.caretakerMaxIdleRounds??2),autoWarmupEnabled:config.autoWarmupEnabled===true,autoWarmupIntervalMinutes:Number(config.autoWarmupIntervalMinutes)||30,caretakerDecisions:Array.isArray(config.caretakerDecisions)?config.caretakerDecisions.slice(0,30):[],caretakerStats:config.caretakerStats&&typeof config.caretakerStats==='object'?config.caretakerStats:null,caretakerSummary:formatCaretakerSummary(config.caretakerStats, Date.now(), desktopRetryState()),desktopRetry:desktopRetryState()});
     }
     if (req.method==='POST'&&u.pathname==='/api/notifications/settings') {
       const changes=validateNotificationSettings(data);
@@ -5493,11 +5495,13 @@ async function main() {
   const autoRedeemMigration = migrateAutoRedeem(storedConfig);
   const quotaResumeMigration = migrateQuotaResume(storedConfig);
   const caretakerMigration = migrateCaretaker(storedConfig);
+  const taskAdvanceMigration = migrateTaskAdvanceDefault(storedConfig);
   const phoneForegroundMigration = migratePhoneContinueForeground(storedConfig);
   const caretakerQueueIdleMigration = migrateCaretakerQueueIdle(storedConfig);
-  config = { ...defaultConfig, ...storedConfig, ...quietMigration, ...autoRedeemMigration, ...quotaResumeMigration, ...caretakerMigration, ...phoneForegroundMigration, ...caretakerQueueIdleMigration };
+  config = { ...defaultConfig, ...storedConfig, ...quietMigration, ...autoRedeemMigration, ...quotaResumeMigration, ...caretakerMigration, ...taskAdvanceMigration, ...phoneForegroundMigration, ...caretakerQueueIdleMigration };
   // 旧配置里继承来的关闭状态已升级为默认开启，回写一次让标记落盘；之后用户手动开关都尊重。
-  if (quietMigration.quietHoursEnabled || autoRedeemMigration.resetCreditAutoRedeem || quotaResumeMigration.caretakerQuotaResumeEnabled || caretakerMigration.caretakerEnabled || phoneForegroundMigration.phoneContinueForegroundEnabled || caretakerQueueIdleMigration.caretakerQueueIdleEnabled) saveConfig().catch(() => {});
+  // taskAdvanceMigration 反过来是把老配置「任务完成自动推进」切成默认关，同样打标回写。
+  if (quietMigration.quietHoursEnabled || autoRedeemMigration.resetCreditAutoRedeem || quotaResumeMigration.caretakerQuotaResumeEnabled || caretakerMigration.caretakerEnabled || taskAdvanceMigration.taskAdvanceDefaultVersion || phoneForegroundMigration.phoneContinueForegroundEnabled || caretakerQueueIdleMigration.caretakerQueueIdleEnabled) saveConfig().catch(() => {});
   // Before anything else: confirm a finished in-place update, or undo a broken one.
   await recoverUpdateState();
   if (storedConfig.feishuTopicRootSchemaVersion !== 2) {

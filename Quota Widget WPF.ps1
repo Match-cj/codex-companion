@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 Add-Type 'using System; using System.Runtime.InteropServices; public static class CompanionMouse { [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key); [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags); [DllImport("user32.dll", EntryPoint="GetWindowLongW")] public static extern int GetWindowLong(IntPtr hwnd, int index); [DllImport("user32.dll", EntryPoint="SetWindowLongW")] public static extern int SetWindowLong(IntPtr hwnd, int index, int value); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }'
-$script:Port=$Port; $script:AppVersion='1.0.127'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:WarmupJob=$null; $script:WarmupPollTimer=$null; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
+$script:Port=$Port; $script:AppVersion='1.0.128'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:WarmupJob=$null; $script:WarmupPollTimer=$null; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
 # 手动退出标记：写进 %APPDATA%\CodexCompanion，启动器和 5 分钟自愈都看它。
 # 用户主动关掉的东西就不该自己回来；只有显式重新启动（-Resume）才清除。
 $script:DataRoot=Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'CodexCompanion'
@@ -896,20 +896,40 @@ function Update-RetryMenuItem($cachedStatus=$null){
  $script:RetryToggleBusy=$false
 }
 $script:RetryItem=New-Object Windows.Controls.MenuItem;$script:RetryItem.IsCheckable=$true;$script:RetryItem.Header='桌面端自动重试';$script:RetryItem.Add_Click({if($script:RetryToggleBusy){return};$script:RetryToggleBusy=$true;$want=[bool]$script:RetryItem.IsChecked;$body=if($want){'{"desktopRetryAutoClick":true}'}else{'{"desktopRetryAutoClick":false}'};try{Invoke-RestMethod "http://127.0.0.1:$script:Port/api/config" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 10|Out-Null;Update-Widget;Show-WidgetNotice "自动重试已$(if($want){'开启'}else{'关闭'})。" 6 '桌面端自动重试' 'green'}catch{Show-WidgetNotice "切换失败：`n$(Get-ApiErrorMessage $_)" 10 'Codex Companion' 'red'}finally{$script:RetryToggleBusy=$false}});if($Menu.Items.Count-ge 2){$Menu.Items.Insert(2,$script:RetryItem)|Out-Null}else{$Menu.Items.Add($script:RetryItem)|Out-Null};Update-RetryMenuItem
-# 托管开关（2026-12-15）：手动开＝「托管」立即全天生效；到点自动开的才叫「夜间托管」。
-$script:CaretakerItem=$null;$script:CaretakerToggleBusy=$false
+# 托管子菜单（2026-12-20）：总开关 + 任务完成自动推进 + 额度恢复续跑；右键直接切，不用进完整页面。
+$script:CaretakerMenu=$null;$script:CaretakerToggleBusy=$false;$script:CaretakerItems=@{}
 function Update-CaretakerMenuItem($cachedStatus=$null){
- if($null-eq$script:CaretakerItem){return}
+ if($null-eq$script:CaretakerMenu){return}
  $script:CaretakerToggleBusy=$true
  try{
-  $st=if($null-ne$cachedStatus){$cachedStatus}else{Get-Status};$on=$false
-  if($null-ne$st-and$null-ne$st.config-and$st.config.PSObject.Properties['caretakerEnabled']){$on=[bool]$st.config.caretakerEnabled}
-  $script:CaretakerItem.IsChecked=$on
-  $script:CaretakerItem.Header="托管：$(if($on){'已开启（立即生效）'}else{'已关闭'})"
+  $st=if($null-ne$cachedStatus){$cachedStatus}else{Get-Status}
+  $cfg=if($null-ne$st-and$null-ne$st.config){$st.config}else{$null}
+  $total=$false;$advance=$false;$resume=$false
+  if($null-ne$cfg){
+   if($cfg.PSObject.Properties['caretakerEnabled']){$total=[bool]$cfg.caretakerEnabled}
+   if($cfg.PSObject.Properties['caretakerNightPilotEnabled']){$advance=[bool]$cfg.caretakerNightPilotEnabled}
+   if($cfg.PSObject.Properties['caretakerQuotaResumeEnabled']){$resume=[bool]$cfg.caretakerQuotaResumeEnabled}
+  }
+  if($null-ne$script:CaretakerItems['total']){$script:CaretakerItems['total'].IsChecked=$total;$script:CaretakerItems['total'].Header="托管总开关：$(if($total){'已开启（立即生效）'}else{'已关闭'})"}
+  if($null-ne$script:CaretakerItems['advance']){$script:CaretakerItems['advance'].IsChecked=$advance;$script:CaretakerItems['advance'].Header="任务完成自动推进：$(if($advance){'已开启'}else{'已关闭'})"}
+  if($null-ne$script:CaretakerItems['resume']){$script:CaretakerItems['resume'].IsChecked=$resume;$script:CaretakerItems['resume'].Header="额度恢复续跑：$(if($resume){'已开启'}else{'已关闭'})"}
  }catch{}
  $script:CaretakerToggleBusy=$false
 }
-$script:CaretakerItem=New-Object Windows.Controls.MenuItem;$script:CaretakerItem.IsCheckable=$true;$script:CaretakerItem.Header='托管（立即生效）';$script:CaretakerItem.ToolTip='手动打开＝立即全天生效；想按时段自动开/关（夜间托管），去完整网页勾选「到点自动开启」。';$script:CaretakerItem.Add_Click({if($script:CaretakerToggleBusy){return};$want=[bool]$script:CaretakerItem.IsChecked;if($want){$choice=Show-WidgetConfirm '打开后立刻进入托管、全天生效：任务完成会自动往下做、额度用完自动切号，需要拿主意的自己定并记进早上报告，不会叫醒你。想按时段自动开/关（夜间托管），去完整网页勾选「到点自动开启」。确定开启吗？' '开启托管' '开启托管' 'purple';if(-not $choice){$script:CaretakerItem.IsChecked=$false;return}};$script:CaretakerToggleBusy=$true;$body=if($want){'{"caretakerEnabled":true}'}else{'{"caretakerEnabled":false}'};try{Invoke-RestMethod "http://127.0.0.1:$script:Port/api/notifications/settings" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 10|Out-Null;Update-Widget;Show-WidgetNotice "托管已$(if($want){'开启（立即生效）'}else{'关闭'})。" 7 '托管' 'purple'}catch{Show-WidgetNotice "切换失败：`n$(Get-ApiErrorMessage $_)" 10 'Codex Companion' 'red'}finally{$script:CaretakerToggleBusy=$false}});if($Menu.Items.Count-ge 3){$Menu.Items.Insert(3,$script:CaretakerItem)|Out-Null}else{$Menu.Items.Add($script:CaretakerItem)|Out-Null}
+function Set-CaretakerSwitch($key,$want,$notice){
+ if($script:CaretakerToggleBusy){return}
+ $script:CaretakerToggleBusy=$true
+ $val=if($want){'true'}else{'false'}
+ $body='{"'+$key+'":'+$val+'}'
+ try{Invoke-RestMethod "http://127.0.0.1:$script:Port/api/notifications/settings" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 10|Out-Null;Update-Widget;Show-WidgetNotice "$notice$(if($want){'已开启。'}else{'已关闭。'})" 7 '托管' 'purple'}catch{Show-WidgetNotice "切换失败：`n$(Get-ApiErrorMessage $_)" 10 'Codex Companion' 'red'}finally{$script:CaretakerToggleBusy=$false}
+}
+$script:CaretakerMenu=New-Object Windows.Controls.MenuItem;$script:CaretakerMenu.Header='托管'
+$totalItem=New-Object Windows.Controls.MenuItem;$totalItem.IsCheckable=$true;$totalItem.ToolTip='手动打开＝立即全天生效；按时段自动开/关（夜间托管）请在完整网页勾选「到点自动开启」。';$totalItem.Add_Click({if($script:CaretakerToggleBusy){return};$want=[bool]$script:CaretakerItems['total'].IsChecked;if($want){$choice=Show-WidgetConfirm '打开后立刻进入托管、全天生效。任务完成是否自动往下推由下面「任务完成自动推进」单独控制；额度用完自动切号。确定开启吗？' '开启托管' '开启托管' 'purple';if(-not$choice){$script:CaretakerItems['total'].IsChecked=$false;return}};Set-CaretakerSwitch 'caretakerEnabled' $want '托管总开关'});$script:CaretakerItems['total']=$totalItem;$script:CaretakerMenu.Items.Add($totalItem)|Out-Null
+$advanceItem=New-Object Windows.Controls.MenuItem;$advanceItem.IsCheckable=$true;$advanceItem.ToolTip='做完一句自动发下一句往下推。默认关＝做完就停，等你测试完再给命令；额度还有很多、来不及用时打开它。';$advanceItem.Add_Click({if($script:CaretakerToggleBusy){return};$want=[bool]$script:CaretakerItems['advance'].IsChecked;Set-CaretakerSwitch 'caretakerNightPilotEnabled' $want '任务完成自动推进'});$script:CaretakerItems['advance']=$advanceItem;$script:CaretakerMenu.Items.Add($advanceItem)|Out-Null
+$resumeItem=New-Object Windows.Controls.MenuItem;$resumeItem.IsCheckable=$true;$resumeItem.ToolTip='额度用尽中断的对话，等额度恢复后自动接着跑；默认开。这是接着同一件事跑完，不是开新一轮。';$resumeItem.Add_Click({if($script:CaretakerToggleBusy){return};$want=[bool]$script:CaretakerItems['resume'].IsChecked;Set-CaretakerSwitch 'caretakerQuotaResumeEnabled' $want '额度恢复续跑'});$script:CaretakerItems['resume']=$resumeItem;$script:CaretakerMenu.Items.Add($resumeItem)|Out-Null
+$script:CaretakerMenu.Add_SubmenuOpened({$script:MenuOpen=$true;Update-CaretakerMenuItem})
+if($Menu.Items.Count-ge 3){$Menu.Items.Insert(3,$script:CaretakerMenu)|Out-Null}else{$Menu.Items.Add($script:CaretakerMenu)|Out-Null}
+Update-CaretakerMenuItem
 # 自动预热开关（2026-12-15）：默认关；只预热确实空闲的号，不碰桌面窗口。
 $script:AutoWarmItem=$null;$script:AutoWarmToggleBusy=$false
 function Update-AutoWarmMenuItem($cachedStatus=$null){

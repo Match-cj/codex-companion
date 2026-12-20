@@ -130,7 +130,7 @@ export function validateNotificationSettings(data) {
     result.resetCreditAutoRedeemLeadMinutes=data.resetCreditAutoRedeemLeadMinutes;
   }
   // 托管（手动立即）/ 夜间托管（到点自动）：总开关 + 子开关 + 时段 + 预留 / 空转阈值。
-  for(const key of ['caretakerEnabled','caretakerQuotaEnabled','caretakerNightPilotEnabled','caretakerAutoSchedule','caretakerWindowEnabled']) {
+  for(const key of ['caretakerEnabled','caretakerQuotaEnabled','caretakerQuotaResumeEnabled','caretakerNightPilotEnabled','caretakerAutoSchedule','caretakerWindowEnabled']) {
     if(Object.hasOwn(data,key)) {
       if(typeof data[key]!=='boolean') throw Error('托管开关格式不正确。');
       result[key]=data[key];
