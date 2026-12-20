@@ -2,10 +2,12 @@
 // 严格限定触发面：只有 handleQuotaExhaustedFailure 登记过的对话才会进来；
 // 429、排队、普通失败、用户手动中止一律不登记，避免额度一有风吹草动就乱续跑。
 //
-// 判据（用户拍板 2026-12-19）：
-// - 登记时记下当时用的账号 + 5h / 周额度读数；
-// - 恢复 = 同一账号读数新鲜（非缓存 / 非错误）、5h 已明显回落、周额度没见底；
-//   周额度见底的号整体跑不了，即便 5h 回落也不算恢复（沿用「见底别空欢喜」口径）。
+// 判据（2026-12-19 定，2026-12-20 用户拍板改）：
+// - 登记时记下当时用的账号 + 5h / 周额度读数（只作记录，不再作为续跑判据）；
+// - 恢复 = 当前正在用的号读数新鲜（非缓存 / 非错误）、5h 已明显回落、周额度没见底；
+//   双号交替用是常态，登记后当前号多半已经切走——不再要求「登记账号恢复」，
+//   只看当前号能不能干活，哪个号恢复了就用哪个号把对话推起来（用户原话）。
+//   当前号见底 → 不续（否则话术发出去又撞额度）；周额度见底的号整体跑不了。
 
 export const QUOTA_RESUME_DEFAULT_VERSION = 1;
 export const QUOTA_RESUME_RECOVERED_BELOW = 90; // 5h 已用回落到 90% 以下视为恢复（留 10% 余量）
@@ -77,25 +79,37 @@ export function quotaIsUsable(account, { recoveredBelow = QUOTA_RESUME_RECOVERED
   return true;
 }
 
+// 当前号能否用来续跑登记对话（2026-12-20 用户拍板改）：
+// 双号交替用是常态，登记后当前号多半已经切走。对话是本地文件、深链按 threadId
+// 定位，不认账号，所以只要当前号本身额度可用（能干活），就用它发话术。
+export function quotaResumeCanRunOnActive(active, { recoveredBelow = QUOTA_RESUME_RECOVERED_BELOW } = {}) {
+  if (!active) return false;
+  return quotaIsUsable(active, { recoveredBelow });
+}
+
 // 扫描待恢复列表，给出此刻该续跑的对话 + 该丢弃的过期登记。纯判定，副作用交给调用方。
+// 恢复判据只看「当前正在用的号」（activeAccount）：它额度可用就把所有未过期的登记
+// 放出去续跑，不再要求登记账号自己恢复——双号交替时登记号多半已经不是当前号。
+// activeAccount 由调用方传入；没传时退回 accounts 里 is_active 的号，再退回第一个号。
 export function quotaResumeDue(pending, accounts, {
   now = Date.now(),
   maxAgeMs = QUOTA_RESUME_MAX_AGE_MS,
   caretakerActive = false,
   enabled = true,
   recoveredBelow = QUOTA_RESUME_RECOVERED_BELOW,
+  activeAccount = null,
 } = {}) {
   const base = pending && typeof pending === 'object' && !Array.isArray(pending) ? pending : {};
   const list = Array.isArray(accounts) ? accounts : [];
+  const active = activeAccount || list.find(item => item?.is_active === true) || null;
+  const activeUsable = quotaIsUsable(active, { recoveredBelow });
   const resumes = [];
   const expired = [];
   for (const [threadId, entry] of Object.entries(base)) {
     const at = Number(entry?.at) || 0;
     if (at && now - at > maxAgeMs) { expired.push(threadId); continue; }
     if (!enabled || !caretakerActive) continue;
-    const account = list.find(item => String(item?.id) === String(entry?.accountId));
-    if (!account) continue;
-    if (!quotaIsUsable(account, { recoveredBelow })) continue;
+    if (!activeUsable) continue;
     resumes.push({ ...entry, threadId });
   }
   return { resumes, expired };

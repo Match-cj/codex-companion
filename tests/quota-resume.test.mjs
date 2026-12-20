@@ -3,14 +3,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
   QUOTA_RESUME_DEFAULT_VERSION, QUOTA_RESUME_RECOVERED_BELOW, QUOTA_RESUME_MAX_AGE_MS,
-  migrateQuotaResume, registerQuotaResume, clearQuotaResume, quotaIsUsable, quotaResumeDue, quotaResumePathDecision,
+  migrateQuotaResume, registerQuotaResume, clearQuotaResume, quotaIsUsable, quotaResumeDue, quotaResumePathDecision, quotaResumeCanRunOnActive,
 } from '../quota-resume.mjs';
 
 const NOW = Date.parse('2026-12-19T00:00:00Z');
 const acct = (over = {}) => ({
-  id: 'a1', name: '品牌组',
+  id: 'a1', name: '品牌组', is_active: true,
   usage: { primary_used_percent: 100, secondary_used_percent: 42, observed_at: NOW / 1000, ...(over.usage || {}) },
   ...(over.id ? { id: over.id } : {}),
+  ...(over.is_active !== undefined ? { is_active: over.is_active } : {}),
   ...(over.cached ? { cached: true } : {}),
 });
 
@@ -96,6 +97,31 @@ test('续完清空后不再重复续跑', () => {
   assert.equal(r.resumes.length, 0, '已清理，不再触发');
 });
 
+test('跨号续跑：只看当前号有没有额度，不要求等于登记账号、也不要求登记号恢复（2026-12-20 双号交替）', () => {
+  // 任务登记在 a2（设计二组，当时额度用尽），但当前号已切到 a1（品牌组）。
+  const p = pending('t2', { accountId: 'a2', accountName: '设计二组' });
+  // 当前号 a1 额度恢复、登记号 a2 仍见底 → 照样进入续跑（用户：哪个恢复了就用哪个继续）。
+  const currentBack = [
+    acct({ id: 'a1', is_active: true, usage: { primary_used_percent: 0 } }),
+    acct({ id: 'a2', is_active: false, usage: { primary_used_percent: 100 } }),
+  ];
+  const r = quotaResumeDue(p, currentBack, { now: NOW, caretakerActive: true });
+  assert.equal(r.resumes.length, 1, '当前号恢复 → 进入待续，不管登记号 a2 是否恢复');
+  assert.equal(r.resumes[0].threadId, 't2');
+  assert.equal(quotaResumeCanRunOnActive(currentBack[0]), true, '当前号 a1 可用 → 允许用当前号发话术');
+  // 显式传 activeAccount 时以它为准（server.mjs 就是这么传的）。
+  const explicit = quotaResumeDue(p, currentBack, { now: NOW, caretakerActive: true, activeAccount: currentBack[0] });
+  assert.equal(explicit.resumes.length, 1);
+  // 当前号自己见底 → 不续（即使登记号恢复了），否则话术发出去又撞额度。
+  const currentGone = [
+    acct({ id: 'a1', is_active: true, usage: { primary_used_percent: 100 } }),
+    acct({ id: 'a2', is_active: false, usage: { primary_used_percent: 0 } }),
+  ];
+  assert.equal(quotaResumeDue(p, currentGone, { now: NOW, caretakerActive: true }).resumes.length, 0, '当前号见底 → 不续');
+  assert.equal(quotaResumeCanRunOnActive(currentGone[0]), false, '当前号见底 → 不允许续');
+  assert.equal(quotaResumeCanRunOnActive(null), false, '没有当前号 → 不允许续');
+});
+
 test('quota recovery picks foreground when desktop is open, backend only when closed', () => {
   assert.deepEqual(quotaResumePathDecision({ desktopOpen: true }), { path: 'foreground', reason: 'desktop-open' });
   assert.deepEqual(quotaResumePathDecision({ desktopOpen: false }), { path: 'backend', reason: 'desktop-closed' });
@@ -104,7 +130,7 @@ test('quota recovery picks foreground when desktop is open, backend only when cl
 
 test('server wires quota-resume: import, config, migration, register, watchdog, foreground resume', () => {
   const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
-  assert.match(server, /import \{ migrateQuotaResume, registerQuotaResume, clearQuotaResume, quotaResumeDue, quotaResumePathDecision \} from '\.\/quota-resume\.mjs'/);
+  assert.match(server, /import \{ migrateQuotaResume, registerQuotaResume, clearQuotaResume, quotaResumeDue, quotaResumePathDecision, quotaResumeCanRunOnActive \} from '\.\/quota-resume\.mjs'/);
   assert.match(server, /caretakerQuotaResumeEnabled: true/);
   assert.match(server, /caretakerQuotaResumeForeground: true/);
   assert.match(server, /caretakerQuotaResumePending: \{\}/);
@@ -124,6 +150,12 @@ test('server wires quota-resume: import, config, migration, register, watchdog, 
     server.indexOf('async function checkQuotaResume()'),
     server.indexOf('async function checkAutoRedeemCredits'),
   );
+  // 2026-12-20：续跑不再要求「当前号 == 登记账号」，只看当前号有没有额度可用。
+  assert.match(resumeBlock, /quotaResumeCanRunOnActive\(active\)/);
+  assert.doesNotMatch(resumeBlock, /String\(active\.id\) !== String\(entry\.accountId\)/);
+  // 判据统一：quotaResumeDue 也收当前号（activeAccount），不再按登记账号判恢复。
+  assert.match(resumeBlock, /activeAccount: active/);
+  assert.match(resumeBlock, /const active = accounts\.find\(account => account\.is_active\)/);
   // 先按桌面是否开着选路；桌面开 → 深链唤醒对话 + 前台发（用推进话术），失败保留 pending
   assert.match(resumeBlock, /quotaResumePathDecision\(\{/);
   assert.match(resumeBlock, /await isCodexDesktopRunning\(\)/);

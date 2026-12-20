@@ -15,7 +15,7 @@ import { isQuotaExhaustedText, quotaLeft, quotaLeftText, pickQuotaSwitchTarget, 
 import { buildQuotaFacts, weeklyQuotaExhausted } from './quota-facts.mjs';
 import { notificationRules, notificationEnabled, notificationType, resetReminderLeads, validateNotificationSettings, nextResetReminder, nextWasteReminder, quotaNoticeAlreadyToday, parseExpirySeconds, planExpirySuffix, planExpiryStale, quietHoursMutes, inQuietHours, migrateQuietHours, QUIET_HOURS_DEFAULT_VERSION } from './notification-settings.mjs';
 import { migrateAutoRedeem, autoRedeemDecision } from './autoredeem.mjs';
-import { migrateQuotaResume, registerQuotaResume, clearQuotaResume, quotaResumeDue, quotaResumePathDecision } from './quota-resume.mjs';
+import { migrateQuotaResume, registerQuotaResume, clearQuotaResume, quotaResumeDue, quotaResumePathDecision, quotaResumeCanRunOnActive } from './quota-resume.mjs';
 import { quotaFailureNoticeDecision } from './caretaker-batch.mjs';
 import { migrateCaretakerQueueIdle, queueIdleNoticeDecision } from './caretaker-queue-idle.mjs';
 import { ADVANCE_PROMPT, migrateCaretaker, migrateTaskAdvanceDefault, reservedWeeklyPercent, quotaCaretakerDecision, caretakerProactiveSwitch, advanceDecision, parseDecisionNotes, decisionRecord, ensureCaretakerStats, accumulateQuotaUsage, bumpCaretakerStat, bumpCaretakerCompleted, formatCaretakerSummary, syncRetryCount, inCaretakerWindow, caretakerActive, caretakerAutoScheduleShouldEnable, caretakerAutoScheduleShouldDisable, caretakerDayKey } from './caretaker.mjs';
@@ -59,7 +59,7 @@ import { protectCredential, unprotectCredential } from './credential-crypto.mjs'
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.129';
+const APP_VERSION = '1.0.130';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -3458,10 +3458,14 @@ async function checkQuotaResume() {
   if (!caretakerActive(config) || config.caretakerQuotaResumeEnabled === false) return;
   if (loginBusy()) return;
   const pending = config.caretakerQuotaResumePending;
+  const active = accounts.find(account => account.is_active);
+  // 2026-12-20 用户拍板：哪个号恢复了就用哪个号继续，不要求登记账号自己恢复。
+  // 续跑判据统一看当前号（activeAccount），和下面发话术用的号保持同一个。
   const { resumes, expired } = quotaResumeDue(pending, accounts, {
     now: Date.now(),
     caretakerActive: caretakerActive(config),
     enabled: config.caretakerQuotaResumeEnabled !== false,
+    activeAccount: active,
   });
   // 过期登记（>7 天没等到恢复）直接丢弃，避免无限堆积。
   if (expired.length) {
@@ -3471,7 +3475,6 @@ async function checkQuotaResume() {
     saveConfig().catch(error => console.error('[quota resume prune]', error.message));
   }
   if (!resumes.length) return;
-  const active = accounts.find(account => account.is_active);
   // 决定走前台还是后台（只判一次）：桌面开着必撞写锁，走前台；桌面没开才走后台注入。
   // 2026-12-19 修：原来无条件走后台，撞写锁 DESKTOP_BUSY_SKIP 连试 185 次没成功。
   const desktopOpen = await isCodexDesktopRunning();
@@ -3482,8 +3485,10 @@ async function checkQuotaResume() {
   for (const entry of resumes) {
     const id = String(entry.threadId || '');
     if (!id || caretakerInFlight.has(`resume:${id}`)) continue;
-    // 只在该账号仍是当前号时续跑：中途切过号就别把话术发到别的号的对话里。
-    if (!active || String(active.id) !== String(entry.accountId)) continue;
+    // 2026-12-20 用户拍板改：双号交替用是常态，登记账号恢复后当前号多半已经切走。
+    // 对话是本地文件、深链按 threadId 定位，不认账号——所以只要有当前号且它有额度能干活，
+    // 就用当前号发话术续跑，不再要求「当前号 == 登记账号」。避免"切了号就永远续不上"。
+    if (!quotaResumeCanRunOnActive(active)) continue;
     caretakerInFlight.add(`resume:${id}`);
     try {
       if (path.path === 'foreground') {
