@@ -62,9 +62,9 @@ test('caretaker-report whitelists queue-idle finish notice so it is not deferred
 
 test('version bumped', () => {
   const server = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
-  assert.match(server, /const APP_VERSION = '1\.0\.137'/);
+  assert.match(server, /const APP_VERSION = '1\.0\.138'/);
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '1.0.137');
+  assert.equal(pkg.version, '1.0.138');
   const widget = readFileSync(new URL('../Quota Widget WPF.ps1', import.meta.url), 'utf8');
-  assert.match(widget, /\$script:AppVersion='1\.0\.137'/);
+  assert.match(widget, /\$script:AppVersion='1\.0\.138'/);
 });

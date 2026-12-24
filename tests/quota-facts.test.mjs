@@ -29,7 +29,8 @@ test('reset labels carry a date so the exact time is available on demand', () =>
   assert.equal(resetText(sec(at(2026, 11, 12, 14, 19)), NOW), '今天 14:19');
   assert.equal(resetText(sec(at(2026, 11, 13, 6, 53)), NOW), '明天 06:53');
   assert.equal(resetText(sec(at(2026, 11, 11, 23, 10)), NOW), '昨天 23:10');
-  assert.equal(resetText(sec(at(2026, 12, 1, 6, 53)), NOW), '12/1 06:53');
+  assert.equal(resetText(sec(at(2026, 12, 1, 6, 53)), NOW), '12/1 周二 06:53');
+  assert.equal(resetText(sec(at(2026, 12, 29, 7, 51)), NOW), '12/29 周二 07:51');
   assert.equal(resetText(0, NOW), '');
   assert.equal(resetText('oops', NOW), '');
 });
@@ -121,7 +122,7 @@ test('widget, server and package versions stay aligned', () => {
   const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
   const widget = fs.readFileSync(new URL('../Quota Widget WPF.ps1', import.meta.url), 'utf8');
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '1.0.137');
-  assert.match(server, /const APP_VERSION = '1\.0\.137'/);
-  assert.match(widget, /\$script:AppVersion='1\.0\.137'/);
+  assert.equal(pkg.version, '1.0.138');
+  assert.match(server, /const APP_VERSION = '1\.0\.138'/);
+  assert.match(widget, /\$script:AppVersion='1\.0\.138'/);
 });

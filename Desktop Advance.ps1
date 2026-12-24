@@ -134,6 +134,8 @@ $edit = $null
 $vpObj = $null
 $sendBtn = $null
 $ipObj = $null
+$staged = $false
+$beforeText = ''
 
 while ((Get-Date) -lt $deadline) {
   $windows = $null
@@ -224,6 +226,21 @@ while ((Get-Date) -lt $deadline) {
     exit 0
   }
 
+  # Newer Codex builds hide/disable the Send button while the composer is empty
+  # (showing a voice button instead). Waiting for Send before typing therefore
+  # times out forever. Stage the prompt once, then re-scan for Send on the next
+  # iteration; remember the original composer text for rollback on timeout.
+  if (-not $best -and $Mode -eq 'advance' -and -not $staged) {
+    try { $beforeText = [string]$vpObj.Current.Value } catch { $beforeText = '' }
+    try {
+      $vpObj.SetValue($prompt)
+      Start-Sleep -Milliseconds 400
+      $staged = $true
+      Emit @{ type = 'stage'; stage = 'staged-before-send'; len = $prompt.Length }
+    } catch { }
+    continue
+  }
+
   if (-not $best) {
     if ($lastStage -ne 'composer') { Emit @{ type = 'waiting'; stage = 'composer' }; $lastStage = 'composer' }
     Start-Sleep -Milliseconds 1200
@@ -236,6 +253,9 @@ while ((Get-Date) -lt $deadline) {
 }
 
 if (-not $target -or -not $edit -or -not $sendBtn) {
+  if ($staged -and $vpObj) {
+    try { $vpObj.SetValue($beforeText); Emit @{ type = 'stage'; stage = 'rolledback' } } catch { Emit @{ type = 'stage'; stage = 'rollback-failed' } }
+  }
   Emit @{ type = 'error'; message = "timeout waiting for codex composer (target=$([bool]$target) edit=$([bool]$edit) send=$([bool]$sendBtn))" }
   exit 3
 }

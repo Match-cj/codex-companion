@@ -3,6 +3,7 @@
 // 全部是纯函数，时间由调用方注入，便于单测。
 
 const pad2 = value => String(value).padStart(2, '0');
+const weekdays = ['日', '一', '二', '三', '四', '五', '六'];
 
 // 官方读数可能是小数；统一四舍五入，和客户端显示规则对齐。
 // 例：已用 99.4% -> 剩余 1%，而不是截断成 0%。
@@ -31,7 +32,9 @@ export function resetText(resetAt, now = Date.now()) {
   if (dayDiff === 0) return `今天 ${clock}`;
   if (dayDiff === 1) return `明天 ${clock}`;
   if (dayDiff === -1) return `昨天 ${clock}`;
-  return `${date.getMonth() + 1}/${date.getDate()} ${clock}`;
+  // 具体日期把周几一起写上（如 12/29 周二 07:51），扫一眼就知道是哪天；
+  // 今天/明天/昨天本身已足够明确，不再重复。
+  return `${date.getMonth() + 1}/${date.getDate()} 周${weekdays[date.getDay()]} ${clock}`;
 }
 
 export function countdownText(resetAt, now = Date.now()) {

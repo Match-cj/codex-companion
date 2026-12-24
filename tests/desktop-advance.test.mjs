@@ -125,3 +125,19 @@ test('runAdvance goes through the serialized queue, and script rolls back unsent
   assert.match(ps1, /\$verified -eq 'unknown' -and \$after -ceq \$prompt/);
   assert.match(ps1, /\$vpObj\.SetValue\(''\)/);
 });
+
+// 2026-12-24: Codex now hides/disables the Send button while the composer is
+// empty, so waiting for Send before typing timed out after an account switch.
+test('foreground send stages the prompt before waiting for the Send button and rolls back on timeout', () => {
+  const ps1 = fs.readFileSync(new URL('../Desktop Advance.ps1', import.meta.url), 'utf8');
+  const bytes = fs.readFileSync(new URL('../Desktop Advance.ps1', import.meta.url));
+  assert.equal(bytes.some(b => b > 127), false, 'Desktop Advance.ps1 must stay pure ASCII for PS 5.1');
+  assert.match(ps1, /\$staged = \$false\s*\n\$beforeText = ''/);
+  assert.match(ps1, /if \(-not \$best -and \$Mode -eq 'advance' -and -not \$staged\)/);
+  assert.match(ps1, /stage = 'staged-before-send'/);
+  assert.match(ps1, /\$vpObj\.SetValue\(\$beforeText\)/);
+  // Stage must happen before the composer-wait branch, not after.
+  const stagedAt = ps1.indexOf("stage = 'staged-before-send'");
+  const waitAt = ps1.indexOf("stage = 'composer'");
+  assert.ok(stagedAt > 0 && waitAt > stagedAt);
+});

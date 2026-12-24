@@ -61,7 +61,7 @@ import { encryptPortablePayload, decryptPortableAccountBackup } from './portable
 import { taskEndRefreshDue, TASK_END_REFRESH_GAP_MS } from './task-end-quota-refresh.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.137';
+const APP_VERSION = '1.0.138';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
