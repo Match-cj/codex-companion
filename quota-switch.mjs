@@ -10,7 +10,7 @@ const QUOTA_EXHAUSTED_PATTERNS = [
   /purchase more credits/i,
   /insufficient[_\s]?quota/i,
   /run out of credits|out of credits/i,
-  /额度已用尽|用量已达上限|额度不足/,
+  /额度已用尽|用量已达上限|额度不足|已达(?:到)?(?:使用|用量)上限/,
 ];
 
 export function isQuotaExhaustedText(text) {

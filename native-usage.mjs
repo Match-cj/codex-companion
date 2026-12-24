@@ -329,7 +329,9 @@ export function createNativeUsage({
       nativeUsageCache.delete(key);
       await readNativeUsage(await nativeAccountEntry(key), true).catch(error => console.warn('[warmup refresh]', humanError(error)));
       await refreshAccounts({ awaitNative: true }).catch(() => {});
-      return { id: key, name: entry.email || entry.name || key, attempts };
+      // 通知称呼统一用备注名（display_name 由 config.accountAliases 注入）；没有备注才退回账号名/邮箱。
+      // 不能返回 entry.email 优先——否则预热/切换通知会把用户备注过的「品牌组」又显示成邮箱。
+      return { id: key, name: publicAccount?.display_name || publicAccount?.name || entry.email || entry.name || key, attempts };
     } finally { nativeWarmupsInProgress.delete(key); }
   }
   // Redeeming a banked reset is irreversible: run it in the same throwaway

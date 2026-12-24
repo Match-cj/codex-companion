@@ -19,6 +19,9 @@ test('real Codex quota-exhausted wording is recognised, ordinary failures are no
   assert.equal(isQuotaExhaustedText("You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 11:35 AM."), true);
   assert.equal(isQuotaExhaustedText('exceeded your current quota'), true);
   assert.equal(isQuotaExhaustedText('额度已用尽'), true);
+  // 2026-12-24 中文客户端原文（截图「你已达到使用上限。升级套餐或充值额度以继续，或稍后再试。」）
+  assert.equal(isQuotaExhaustedText('你已达到使用上限。升级套餐或充值额度以继续，或稍后再试。'), true);
+  assert.equal(isQuotaExhaustedText('已达到用量上限'), true);
   assert.equal(isQuotaExhaustedText('429 Too Many Requests'), false);
   assert.equal(isQuotaExhaustedText('selected model is at capacity'), false);
   assert.equal(isQuotaExhaustedText(''), false);

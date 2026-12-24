@@ -16,6 +16,7 @@ import { buildQuotaFacts, weeklyQuotaExhausted } from './quota-facts.mjs';
 import { notificationRules, notificationEnabled, notificationType, resetReminderLeads, validateNotificationSettings, nextResetReminder, nextWasteReminder, quotaNoticeAlreadyToday, parseExpirySeconds, planExpirySuffix, planExpiryStale, quietHoursMutes, inQuietHours, migrateQuietHours, QUIET_HOURS_DEFAULT_VERSION } from './notification-settings.mjs';
 import { migrateAutoRedeem, autoRedeemDecision } from './autoredeem.mjs';
 import { migrateQuotaResume, registerQuotaResume, clearQuotaResume, quotaResumeDue, quotaResumePathDecision, quotaResumeCanRunOnActive } from './quota-resume.mjs';
+import { rememberQuotaExhaustedRecent, forgetQuotaExhaustedRecent, pruneQuotaExhaustedRecent, quotaResumeCatchupDecision, quotaResumePendingSummary, cancelQuotaResume } from './quota-resume-catchup.mjs';
 import { quotaFailureNoticeDecision } from './caretaker-batch.mjs';
 import { migrateCaretakerQueueIdle, queueIdleNoticeDecision } from './caretaker-queue-idle.mjs';
 import { ADVANCE_PROMPT, migrateCaretaker, migrateTaskAdvanceDefault, reservedWeeklyPercent, quotaCaretakerDecision, caretakerProactiveSwitch, advanceDecision, parseDecisionNotes, decisionRecord, ensureCaretakerStats, accumulateQuotaUsage, bumpCaretakerStat, bumpCaretakerCompleted, formatCaretakerSummary, syncRetryCount, inCaretakerWindow, caretakerActive, caretakerAutoScheduleShouldEnable, caretakerAutoScheduleShouldDisable, caretakerDayKey } from './caretaker.mjs';
@@ -57,9 +58,10 @@ import { decideConfigRecovery } from './config-recovery.mjs';
 import { DEFAULT_FEED as DEFAULT_UPDATE_FEED, MANIFEST_NAME as UPDATE_MANIFEST_NAME, normalizeVersion, summarizeRelease, depsFingerprint, isSafeRelativePath, normalizeUpdateMode, idleUpdateDecision, DEFAULT_IDLE_SECONDS, DEFAULT_UPDATE_MODE } from './update.mjs';
 import { protectCredential, unprotectCredential } from './credential-crypto.mjs';
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
+import { taskEndRefreshDue, TASK_END_REFRESH_GAP_MS } from './task-end-quota-refresh.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.130';
+const APP_VERSION = '1.0.137';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -105,6 +107,7 @@ const defaultConfig = {
   caretakerQuotaResumeEnabled: true,
   caretakerQuotaResumeForeground: true, // 桌面开着时走前台发、绕开写锁（默认开；关掉回退后台注入）
   caretakerQuotaResumePending: {},     // threadId -> {accountId,accountName,primaryUsed,weeklyUsed,at}
+  caretakerQuotaExhaustedRecent: {},   // threadId -> {at,title,cwd}，桌面对话因额度用尽停住的记录；进托管时回看最近一个
   quotaResumeDefaultVersion: 0,
   // 手机 OK 表情 /「继续」短句：优先前台发推进话术，别把用户桌面塞进后台（老配置靠迁移开启）。
   phoneContinueForegroundEnabled: true,
@@ -156,7 +159,8 @@ const defaultConfig = {
   caretakerWindowEnabled: true,      // 兼容旧字段：inCaretakerWindow 判断时段仍用它（false=全天）
   caretakerStart: '22:00',           // 北京时间，支持跨午夜
   caretakerEnd: '08:00',
-  caretakerWeeklyReservePerWorkday: 10, // 共享号：每个工作日给同事留的周额度%
+  caretakerWeeklyReserveEnabled: false, // 2026-12-21：切号时给目标号留周额度的开关。默认关＝见底就切、不卡周额度；开＝按每工作日数字留。改名「保留额度」，不再叫"给同事留"。
+  caretakerWeeklyReservePerWorkday: 10, // 「保留额度」打开时：每个工作日给目标号留的周额度%
   caretakerPrimaryReserve: 30,       // 切号目标号至少要留的 5h 额度%
   caretakerMaxIdleRounds: 2,         // 连续几轮没有实质产出就停，防对着重连空烧
   // 队列跑空收口（2026-12-19 重做）：判据换成客观「进行中/排队任务数」，不再猜回复文字。
@@ -248,6 +252,7 @@ function publicConfig() {
     caretakerWindowEnabled: config.caretakerWindowEnabled !== false,
     caretakerStart: config.caretakerStart || '22:00',
     caretakerEnd: config.caretakerEnd || '08:00',
+    caretakerWeeklyReserveEnabled: config.caretakerWeeklyReserveEnabled === true,
     caretakerWeeklyReservePerWorkday: Number(config.caretakerWeeklyReservePerWorkday ?? 10),
     caretakerPrimaryReserve: Number(config.caretakerPrimaryReserve ?? 30),
     caretakerMaxIdleRounds: Number(config.caretakerMaxIdleRounds ?? 2),
@@ -888,6 +893,7 @@ async function finishCrossReviewAsync({ taskId, prompt, finalText, cwd, key, mod
 
 async function notifyTurnResult(text, { taskId, turnId, finalText, imagePaths = [], htmlPaths = [], cwd = '' }) {
   if (!await markCodexTurnComplete(turnId)) return;
+  if (typeof refreshQuotaOnTaskEnd === 'function') refreshQuotaOnTaskEnd();
   const quota = await currentQuotaText();
   const resultType=/\n\n状态：失败\s*$/.test(text)?'task_failed':'task_completed';
   if (resultType === 'task_completed') finishCrossReview({ taskId, finalText, cwd, status: 'completed' });
@@ -2609,6 +2615,17 @@ function startManualQuotaRefresh() {
   setTimeout(() => finish('刷新用时较长，已按现有数据继续。'), 70000).unref?.();
   return { ...manualQuotaRefresh, started: true };
 }
+// 任务结束就立刻重读额度：官方用量接口可能滞后于 Codex 的实际判定（例如刚报「已达上限」
+// 时浮窗还显示剩 2%），等 5 分钟定时刷新太慢。复用点击刷新那套异步机制，自带防并发和超时保护。
+let lastTaskEndQuotaRefreshAt = 0;
+function refreshQuotaOnTaskEnd() {
+  const now = Date.now();
+  if (!taskEndRefreshDue(now, lastTaskEndQuotaRefreshAt, TASK_END_REFRESH_GAP_MS)) return false;
+  lastTaskEndQuotaRefreshAt = now;
+  const result = startManualQuotaRefresh();
+  if (result?.started) console.log('[task-end quota refresh] started');
+  return true;
+}
 async function refreshAccounts({ forceNative = false, awaitNative = false } = {}) {
   await syncExternalAuthToNativeVault().catch(error => console.error('[external auth sync]', humanError(error)));
   const nativePromise = readNativeUsages(forceNative).catch(error => { console.error('[native usage]', error.message); return new Map(); });
@@ -3037,6 +3054,18 @@ function notifyCaretakerStateChange() {
     config.caretakerQueueIdleSawTask = false;
     config.caretakerQueueIdleSince = 0;
     config.caretakerQueueIdleNotified = false;
+    // 没额度时点进托管＝「等额度恢复自动继续刚才那个对话」（2026-12-24 用户拍板）。
+    // 只回看最近一个因额度用尽停住的桌面对话；用户随后手动发消息即自动撤销。
+    if (config.caretakerQuotaResumeEnabled !== false) {
+      const catchup = quotaResumeCatchupDecision({
+        pending: config.caretakerQuotaResumePending,
+        recent: config.caretakerQuotaExhaustedRecent,
+        active: accounts.find(account => account.is_active) || null,
+      });
+      config.caretakerQuotaResumePending = catchup.pending;
+      config.caretakerQuotaExhaustedRecent = pruneQuotaExhaustedRecent(config.caretakerQuotaExhaustedRecent);
+      if (catchup.entry) console.log('[quota resume catchup] registered on caretaker enter:', catchup.entry.threadId);
+    }
     saveConfig().catch(error => console.error('[caretaker session start save]', error.message));
     // 只有「到点自动开」进的才算夜间托管；手动开的一律叫托管。
     const scheduled = caretakerAutoOpened === true && inCaretakerWindow(config);
@@ -3045,6 +3074,13 @@ function notifyCaretakerStateChange() {
     const window = scheduled ? `${config.caretakerStart || '22:00'}–${config.caretakerEnd || '08:00'}（北京时间）` : '全天（手动开启，立即生效）';
     notify(`🟣 已进入${label}（${window}）\n这段时间完成任务后会自动推进下一句、额度见底自动接力切号；需要拿主意的决策卡和锁屏我会立刻提醒你，其余通知先攒着，退出托管时一次性汇报，不打扰你。浮窗圆环中间会显示一个大号紫色「托」字。`, { appName: label, notificationType: 'caretaker_start' }).catch(error => console.error('[caretaker enter notice]', error.message));
   } else {
+    // 退出托管＝全部停工，撤销「等额度恢复续跑」的挂账，避免下次进托管翻出旧对话续跑。
+    if (Object.keys(config.caretakerQuotaResumePending || {}).length || Object.keys(config.caretakerQuotaExhaustedRecent || {}).length) {
+      const canceled = cancelQuotaResume(config.caretakerQuotaResumePending, config.caretakerQuotaExhaustedRecent);
+      config.caretakerQuotaResumePending = canceled.pending;
+      config.caretakerQuotaExhaustedRecent = canceled.recent;
+      saveConfig().catch(error => console.error('[caretaker exit resume clear]', error.message));
+    }
     notify(`⚪ 已退出${lastCaretakerLabel}\n现在不会自动推进、不会切号，也不会动你桌面上的 Codex。`, { appName: lastCaretakerLabel, notificationType: 'caretaker_stop' }).catch(error => console.error('[caretaker exit notice]', error.message));
     sendCaretakerSessionReport();
   }
@@ -3141,7 +3177,7 @@ async function checkAutoWarmup() {
     const skipped = [];
     for (const account of candidates) {
       const id = String(account.id || '');
-      const name = account.display_name || account.name || id;
+      const name = accountDisplayName(account);
       // 判定必须用实时额度，不能用 account.usage 内存快照：快照滞后会把「窗口其实在计时」
       // 看成「窗口已过期/空的」，于是每 30 分钟白发一次请求、白烧额度还刷通知。
       // readNativeUsage(entry, true) 走隔离临时进程读官方额度接口，force=true 跳过 4 分钟缓存；
@@ -3207,12 +3243,14 @@ async function checkAutoWarmup() {
           await appendWarmupLog(`自动预热后实时额度读取失败 ${name}：${humanError(error)}`, 'WARN');
         }
         if (!Object.keys(after).length) after = { ...(accounts.find(item => String(item.id) === id)?.usage || {}) };
-        const verdict = verifyWarmupWindow(usage, after, { now, name: result.name || name });
+        // 称呼统一用备注名：name 已经来自 accountDisplayName 装饰过的 account，别用 result.name
+        // （底层 warmupNativeAccount 返回的是邮箱，会把备注过的号又显示成邮箱）。
+        const verdict = verifyWarmupWindow(usage, after, { now, name });
         await appendWarmupLog(`自动预热 ${name}：${verdict.started ? '窗口已启动' : '窗口未启动'}/${verdict.reason} · 重置 ${fmtWarmupClock(after.primary_resets_at)}`, verdict.started ? 'INFO' : 'WARN');
         // 只把「真的启动了新窗口」推给飞书。window_unchanged / natural_reset / usage_stale
         // 这些没生效的请求只写日志，不再发那种「已发出请求但窗口没开始」的迷惑消息刷屏。
         if (verdict.started) {
-          done.push(describeWarmupWindow(after, { now, name: result.name || name, started: verdict.started, reason: verdict.reason }));
+          done.push(describeWarmupWindow(after, { now, name, started: verdict.started, reason: verdict.reason }));
         }
       } catch (error) {
         await appendWarmupLog(`自动预热失败 ${name}：${humanError(error)}`, 'ERROR');
@@ -3402,9 +3440,14 @@ async function checkCaretakerQuota() {
   if (!active) return;
   const others = accounts.filter(account => !account.is_active);
   const now = Date.now();
+  // 2026-12-21：「保留额度」开关默认关＝切号不预留周额度，当前号见底就直接切。
+  // 关掉时把 perWorkday 传 0（reservedWeeklyPercent 返回 0）；打开才按填的数字留。
+  const perWorkday = config.caretakerWeeklyReserveEnabled === true
+    ? Number(config.caretakerWeeklyReservePerWorkday ?? 10)
+    : 0;
   const common = {
     active, others, now,
-    perWorkday: Number(config.caretakerWeeklyReservePerWorkday ?? 10),
+    perWorkday,
     primaryReserve: Number(config.caretakerPrimaryReserve ?? 30),
     busyCount: activeTaskCount(),
   };
@@ -3435,7 +3478,10 @@ async function checkCaretakerQuota() {
     const reasonText = proactive
       ? `${activeName} 还能用，但 ${name} 的额度快重置了（重置会抹平已用量，现在用更划算），已提前切过去`
       : `${activeName} 的 5 小时额度用完了，已自动切到 ${name}`;
-    notify(`托管：${reasonText}\n给同事留的额度也守住了（每个工作日留 ${config.caretakerWeeklyReservePerWorkday ?? 10}%）。下一句推进话术会接着发。`, { appName: '托管' }).catch(error => console.error('[caretaker switch notice]', error.message));
+    const reserveLine = config.caretakerWeeklyReserveEnabled === true
+      ? `已按「保留额度」给目标号留周额度（每个工作日 ${config.caretakerWeeklyReservePerWorkday ?? 10}%）。`
+      : '「保留额度」是关的，切号不卡周额度。';
+    notify(`托管：${reasonText}\n${reserveLine}下一句推进话术会接着发。`, { appName: '托管' }).catch(error => console.error('[caretaker switch notice]', error.message));
     // 切完号后，把桌面端那个对话接着往下推。
     // 2026-12-17：桌面端重开会占住对话写锁，后台 continueThreadFromFeishu 必然撞
     // active writer 失败（这正是「切了号却没继续」的根因）。改成前台推进：等 Codex
@@ -3722,6 +3768,17 @@ function observeSessionPrompt(event, threadId) {
   const previous = sessionActivities.get(threadId) || { id: threadId, source: 'desktop', status: 'unknown', title: '', cwd: '' };
   if (!previous.title || previous.title === 'Codex') previous.title = title.slice(0, 100);
   sessionActivities.set(threadId, previous);
+  // 用户手动发消息（含手动回复「继续」）＝自己接管了这个对话，立刻撤销「等额度恢复续跑」，
+  // 否则额度一恢复会再自动发一句，和用户手动推进撞车。
+  const recent = config.caretakerQuotaExhaustedRecent;
+  const hadRecent = recent && recent[threadId];
+  const hadPending = config.caretakerQuotaResumePending && config.caretakerQuotaResumePending[threadId];
+  if (hadRecent || hadPending) {
+    const canceled = cancelQuotaResume(config.caretakerQuotaResumePending, recent, threadId);
+    config.caretakerQuotaResumePending = canceled.pending;
+    config.caretakerQuotaExhaustedRecent = canceled.recent;
+    saveConfig().catch(error => console.error('[quota resume catchup cancel]', error.message));
+  }
 }
 function conversationTitle(text) {
   const raw = String(text || '').trim();
@@ -3934,6 +3991,17 @@ async function processCodexSessionAppend(file) {
         await notify(`Codex 任务因 429 限流中断\n对话：${threadId}\n请在这条通知下添加快捷表情继续，或稍后在 Codex 中重试。\n${dashboardLink(`#task=${encodeURIComponent(threadId)}`)}`, { appName: 'Codex 任务', taskId: threadId });
         continue;
       }
+      // 记下「桌面对话因额度用尽停住」，不管当时托管开没开。这样用户先撞上限、后点托管时
+      // 也能回看最近一个对话登记等恢复续跑（2026-12-24）；用户随后手动发消息会立刻撤销。
+      if (isQuotaExhaustedText(`${message}\n${rawError}`)) {
+        const remembered = rememberQuotaExhaustedRecent(config.caretakerQuotaExhaustedRecent, {
+          threadId, at: Date.now(), title: sessionActivities.get(threadId)?.title || '', cwd: sessionActivities.get(threadId)?.cwd || '',
+        });
+        if (remembered.added) {
+          config.caretakerQuotaExhaustedRecent = pruneQuotaExhaustedRecent(remembered.recent);
+          saveConfig().catch(error => console.error('[quota resume catchup remember]', error.message));
+        }
+      }
       const capacityFailure = /selected model is at capacity|model is temporarily unavailable/i.test(eventText);
       const takeoverKey = `${file}:${turnId}`;
       // The watcher is already pressing Retry on the user's behalf, so a
@@ -4004,6 +4072,8 @@ async function processCodexSessionAppend(file) {
           });
           if (noticeDecision.suppress) {
             console.log('[caretaker] quota-exhausted failure notice suppressed (auto-resume pending):', threadId);
+            // 这条分支被抑制通知、走不到 notifyTurnResult，但正是「额度刚见底」最需要立刻刷新显示的时候。
+            refreshQuotaOnTaskEnd();
             maybeWarnContextPressure(threadId).catch(error => console.error('[context pressure]', error.message));
             continue;
           }
@@ -4460,6 +4530,7 @@ async function handle(req, res) {
         feishu:publicFeishuState(),
         accounts:accounts.map(account=>({...account,quotaFacts:buildQuotaFacts(account.usage,Date.now())})),
         quotaRefresh:{ running:manualQuotaRefresh.running, startedAt:manualQuotaRefresh.startedAt, finishedAt:manualQuotaRefresh.finishedAt, error:manualQuotaRefresh.error },
+        quotaResumePending:quotaResumePendingSummary(config.caretakerQuotaResumePending, config.caretakerQuotaExhaustedRecent),
         networkHealth,
         tasks:Object.fromEntries(tasks),
         taskActivity:{ rows: publicTaskActivity(), monitorReady: codexSessionWatcherReady, note: '桌面任务依据最近本地记录显示，不是客户端实时运行保证；历史记录只用于展示，不补发通知。' },
@@ -4619,7 +4690,7 @@ async function handle(req, res) {
       const id=String(data.id);
       const account=accounts.find(item=>String(item.id)===id);
       if(!account){await appendWarmupLog(`预热被拒：找不到账号 ${id.slice(0,60)}`,'WARN');throw Error('没有找到这个账号，请刷新后再试。');}
-      const name=account.display_name||account.name||id;
+      const name=accountDisplayName(account);
       const before={...(account.usage||{})};
       const decision=warmupDecision(before,{accountName:name});
       await appendWarmupLog(`收到预热请求：${name} · 5 小时已用 ${before.primary_used_percent??'?'}% · 周已用 ${before.secondary_used_percent??'?'}% · 重置 ${fmtWarmupClock(before.primary_resets_at)} · 判定 ${decision.action}/${decision.reason}`);
@@ -4631,7 +4702,7 @@ async function handle(req, res) {
         const result=await warmupNativeAccount(id);
         const refreshed=accounts.find(item=>String(item.id)===id);
         const after=refreshed?.usage||{};
-        const verdict=verifyWarmupWindow(before,after,{name:result.name||name});
+        const verdict=verifyWarmupWindow(before,after,{name});
         await appendWarmupLog(`${name} 请求完成：重置 ${fmtWarmupClock(before.primary_resets_at)} -> ${fmtWarmupClock(after.primary_resets_at)} · ${verdict.started?'窗口已启动':'窗口未启动'}/${verdict.reason}`,verdict.started?'INFO':'WARN');
         return send(res,200,{ok:verdict.started,started:verdict.started,skipped:false,...result,reason:verdict.reason,window:{resetAt:verdict.resetAt,startedAt:verdict.startedAt,beforeResetAt:verdict.beforeResetAt,afterResetAt:verdict.afterResetAt},message:verdict.message,logPath:warmupLogPath});
       }catch(error){
@@ -4698,8 +4769,17 @@ async function handle(req, res) {
       config.feishuImageRelayEnabled = data.enabled; config.feishuImageRelayRoot = root;
       await saveConfig(); return send(res,200,{ok:true});
     }
+    if (req.method==='POST'&&u.pathname==='/api/caretaker/quota-resume/cancel') {
+      if (!isLoopback(req.socket.remoteAddress)) return send(res,403,{error:'取消等待恢复只能在本机操作'});
+      const target = data.threadId ? String(data.threadId) : '';
+      const canceled = cancelQuotaResume(config.caretakerQuotaResumePending, config.caretakerQuotaExhaustedRecent, target);
+      config.caretakerQuotaResumePending = canceled.pending;
+      config.caretakerQuotaExhaustedRecent = target ? canceled.recent : {};
+      await saveConfig();
+      return send(res,200,{ok:true,removed:canceled.removed,quotaResumePending:quotaResumePendingSummary(config.caretakerQuotaResumePending, config.caretakerQuotaExhaustedRecent)});
+    }
     if (req.method==='GET'&&u.pathname==='/api/notifications/settings') {
-      return send(res,200,{rules:notificationRules.map(rule=>({...rule,enabled:notificationEnabled(config,rule.id)})),resetReminderLeadMinutes:resetReminderLeads(config),stallMinutes:Number(config.stallMinutes)||3,wasteReminderLeadMinutes:Number(config.wasteReminderLeadMinutes)||30,wasteReminderMinPercent:Number(config.wasteReminderMinPercent)||30,resetCreditAutoRedeem:config.resetCreditAutoRedeem===true,resetCreditAutoRedeemLeadMinutes:Number(config.resetCreditAutoRedeemLeadMinutes)||10,quietHoursEnabled:!!config.quietHoursEnabled,quietHoursStart:config.quietHoursStart||'22:00',quietHoursEnd:config.quietHoursEnd||'08:00',quietHoursActive:!!inQuietHours(config),caretakerEnabled:config.caretakerEnabled===true,caretakerActive:caretakerActive(config),caretakerInWindow:inCaretakerWindow(config),caretakerQuotaEnabled:config.caretakerQuotaEnabled!==false,caretakerQuotaResumeEnabled:config.caretakerQuotaResumeEnabled!==false,caretakerNightPilotEnabled:config.caretakerNightPilotEnabled!==false,caretakerAutoSchedule:config.caretakerAutoSchedule===true,caretakerWindowEnabled:config.caretakerWindowEnabled!==false,caretakerStart:config.caretakerStart||'22:00',caretakerEnd:config.caretakerEnd||'08:00',caretakerWeeklyReservePerWorkday:Number(config.caretakerWeeklyReservePerWorkday??10),caretakerPrimaryReserve:Number(config.caretakerPrimaryReserve??30),caretakerMaxIdleRounds:Number(config.caretakerMaxIdleRounds??2),autoWarmupEnabled:config.autoWarmupEnabled===true,autoWarmupIntervalMinutes:Number(config.autoWarmupIntervalMinutes)||30,caretakerDecisions:Array.isArray(config.caretakerDecisions)?config.caretakerDecisions.slice(0,30):[],caretakerStats:config.caretakerStats&&typeof config.caretakerStats==='object'?config.caretakerStats:null,caretakerSummary:formatCaretakerSummary(config.caretakerStats, Date.now(), desktopRetryState()),desktopRetry:desktopRetryState()});
+      return send(res,200,{rules:notificationRules.map(rule=>({...rule,enabled:notificationEnabled(config,rule.id)})),resetReminderLeadMinutes:resetReminderLeads(config),stallMinutes:Number(config.stallMinutes)||3,wasteReminderLeadMinutes:Number(config.wasteReminderLeadMinutes)||30,wasteReminderMinPercent:Number(config.wasteReminderMinPercent)||30,resetCreditAutoRedeem:config.resetCreditAutoRedeem===true,resetCreditAutoRedeemLeadMinutes:Number(config.resetCreditAutoRedeemLeadMinutes)||10,quietHoursEnabled:!!config.quietHoursEnabled,quietHoursStart:config.quietHoursStart||'22:00',quietHoursEnd:config.quietHoursEnd||'08:00',quietHoursActive:!!inQuietHours(config),caretakerEnabled:config.caretakerEnabled===true,caretakerActive:caretakerActive(config),caretakerInWindow:inCaretakerWindow(config),caretakerQuotaEnabled:config.caretakerQuotaEnabled!==false,caretakerQuotaResumeEnabled:config.caretakerQuotaResumeEnabled!==false,caretakerProactiveSwitch:config.caretakerProactiveSwitch!==false,caretakerNightPilotEnabled:config.caretakerNightPilotEnabled!==false,caretakerAutoSchedule:config.caretakerAutoSchedule===true,caretakerWindowEnabled:config.caretakerWindowEnabled!==false,caretakerStart:config.caretakerStart||'22:00',caretakerEnd:config.caretakerEnd||'08:00',caretakerWeeklyReserveEnabled:config.caretakerWeeklyReserveEnabled===true,caretakerWeeklyReservePerWorkday:Number(config.caretakerWeeklyReservePerWorkday??10),caretakerPrimaryReserve:Number(config.caretakerPrimaryReserve??30),caretakerMaxIdleRounds:Number(config.caretakerMaxIdleRounds??2),autoWarmupEnabled:config.autoWarmupEnabled===true,autoWarmupIntervalMinutes:Number(config.autoWarmupIntervalMinutes)||30,caretakerDecisions:Array.isArray(config.caretakerDecisions)?config.caretakerDecisions.slice(0,30):[],caretakerStats:config.caretakerStats&&typeof config.caretakerStats==='object'?config.caretakerStats:null,caretakerSummary:formatCaretakerSummary(config.caretakerStats, Date.now(), desktopRetryState()),desktopRetry:desktopRetryState()});
     }
     if (req.method==='POST'&&u.pathname==='/api/notifications/settings') {
       const changes=validateNotificationSettings(data);

@@ -213,7 +213,7 @@ test('命名区分：手动开叫托管，到点自动开才叫夜间托管', ()
   assert.match(widget, /托管总开关：\$\(if\(\$total\)\{'已开启（立即生效）'\}/);
   assert.match(widget, /夜间托管/); // 只在「到点自动开」的说明里出现
   assert.match(dashboard, /托管（手动立即） \/ 夜间托管（定时自动）/);
-  assert.match(dashboard, /id="caretakerAutoSchedule"[^>]*>夜间托管：到点自动开启/);
+  assert.match(dashboard, /id="caretakerAutoSchedule"[\s\S]{0,160}夜间托管：到点自动开/);
   assert.match(server, /const label = scheduled \? '夜间托管（定时）' : '托管'/);
   assert.doesNotMatch(ADVANCE_PROMPT, /夜间托管/);
 });

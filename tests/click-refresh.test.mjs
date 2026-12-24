@@ -88,7 +88,7 @@ test('every click entry point in the widget really asks the backend for fresh qu
   assert.match(widget, /\$Refresh\.Add_Click\(\{Request-QuotaRefresh\}\)/);
   assert.match(widget, /\$sender\.Text='↻ 刷新中…';Request-QuotaRefresh/);
   assert.match(widget, /Add_Tick\(\{Poll-QuotaRefresh\}\)/);
-  assert.match(widget, /quotaRefresh\.finishedAt-ge\$script:QuotaRefreshStartedAt/);
+  assert.match(widget, /\[double\]\$qr\.finishedAt-ge\$script:QuotaRefreshStartedAt/);
   assert.match(widget, /function Refresh-Detail/);
   assert.doesNotMatch(widget, /\$Refresh\.Add_Click\(\{Update-Widget\}\)/);
   assert.match(dashboard, /body:'\{"quick":true\}'/);

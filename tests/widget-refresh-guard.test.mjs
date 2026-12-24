@@ -43,7 +43,7 @@ test('ring clicks are throttled, poll less often, and show progress without repa
   assert.match(refreshBlock, /\$script:DetailRefreshLabel\.Text='↻ 刷新中…'/);
   assert.match(refreshBlock, /\$script:DetailRefreshLabel\.Text='↻'/);
   assert.match(detailBlock, /\$script:DetailRefreshLabel=\$refreshLabel/);
-  assert.match(widget, /FromMilliseconds\(1500\);\$script:QuotaPollTimer/);
+  assert.match(widget, /FromMilliseconds\(3000\);\$script:QuotaPollTimer/);
   assert.match(widget, /api\/status" -TimeoutSec 2/);
   // The self-test path must still be a no-op for network calls.
   assert.match(refreshBlock, /if\(\$SelfTest\)\{return\}/);
@@ -69,5 +69,5 @@ test('the widget self-test really exercises a completed refresh without reopenin
 test('widget, server and package versions stay aligned', () => {
   assert.ok(server.includes(`const APP_VERSION = '${pkg.version}'`));
   assert.match(widget, new RegExp(`\\$script:AppVersion='${pkg.version.replace(/\./g, '\\.')}'`));
-  assert.equal(pkg.version, '1.0.130');
+  assert.equal(pkg.version, '1.0.137');
 });

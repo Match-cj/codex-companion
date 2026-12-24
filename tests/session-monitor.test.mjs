@@ -5,6 +5,8 @@ import vm from 'node:vm';
 import path from 'node:path';
 import os from 'node:os';
 import fsp from 'node:fs/promises';
+import { isQuotaExhaustedText } from '../quota-switch.mjs';
+import { rememberQuotaExhaustedRecent, pruneQuotaExhaustedRecent } from '../quota-resume-catchup.mjs';
 
 const source = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
 const start = source.indexOf('function sessionAppendStartOffset(');
@@ -51,6 +53,8 @@ function monitorContext() {
     // 决策卡提醒依赖（2026-12-16）：vm 抠出来的函数没有主模块的 import，补桩即可。
     decisionCardFromEvent: () => null, answeredCallIdsFromText: () => new Set(),
     decisionCardKey: () => '', formatDecisionCardNotice: () => '', trimDecisionLedger: ledger => ledger || {},
+    // 桌面额度用尽中断记录依赖（2026-12-24）：直接注入真实纯函数。
+    isQuotaExhaustedText, rememberQuotaExhaustedRecent, pruneQuotaExhaustedRecent,
     taskConversationLabel: async id => id, notify: async () => {}, saveConfig: async () => {} };
   vm.createContext(c);
   for (const [from, to] of [

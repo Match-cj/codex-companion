@@ -30,6 +30,20 @@ test('a natural reset near the request is NOT reported as this warm-up starting 
   assert.equal(realStart.reason, 'window_started');
 });
 
+test('warm-up notices use the account remark name, never the raw email (2026-12-21)', () => {
+  // 回归：用户给两个号备注了「品牌组/设计二组」，但预热通知又显示成 mrk44444@163.com。
+  // 根因：warmupNativeAccount 返回 entry.email 优先，server 用 result.name || name 把它
+  // 盖掉了备注名。三处通知 + 源头都必须备注名优先。
+  const nu = fs.readFileSync(new URL('../native-usage.mjs', import.meta.url), 'utf8');
+  assert.match(nu, /name: publicAccount\?\.display_name \|\| publicAccount\?\.name \|\| entry\.email/);
+  const src = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /result\.name\s*\|\|\s*name/);
+  assert.match(src, /const name = accountDisplayName\(account\);\s*\n\s*\/\/ 判定必须用实时额度/);
+  // 自动预热循环与手动预热端点都用 accountDisplayName 取名字。
+  const nameDecls = src.match(/const name\s*=\s*accountDisplayName\(account\)/g) || [];
+  assert.ok(nameDecls.length >= 2, '自动预热和手动预热都要用备注名');
+});
+
 test('warm-up cooldown is charged when the request is sent, even if it fails', () => {
   const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
   const sendIdx = server.indexOf('const result = await warmupNativeAccount(id);');
