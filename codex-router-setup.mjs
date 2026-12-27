@@ -1,0 +1,249 @@
+// 极简 Codex 混合模型路由的「配置开关」：生成合并模型目录 + 改/还原 ~/.codex/config.toml。
+// 只动两个地方：官方 HTTP provider 的 base_url 改指本机路由；顶层加 model_catalog_json。
+// 不改登录方式、不写 Key、不动其它配置；关闭时原样还原。
+import { readFileSync, writeFileSync, existsSync, readdirSync, mkdirSync } from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { parseCodexConfigToml } from './codex-mode.mjs';
+import { CODEX_ROUTER_DEFAULT_PORT, CODEX_ROUTER_OFFICIAL_BASE } from './codex-router.mjs';
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+export const OFFICIAL_PROVIDER_SECTION = 'model_providers.chatgpt-http';
+export const ROUTER_BASE_URL = (port = CODEX_ROUTER_DEFAULT_PORT) => `http://127.0.0.1:${port}/v1`;
+
+export function defaultStateDir() {
+  return path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'CodexCompanion');
+}
+export function catalogPathFor(stateDir = defaultStateDir()) {
+  return path.join(stateDir, 'codex-model-catalog.json');
+}
+export function statePathFor(stateDir = defaultStateDir()) {
+  return path.join(stateDir, 'codex-router-state.json');
+}
+
+function findSectionRange(lines, sectionName) {
+  const header = `[${sectionName}]`;
+  let start = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].trim() === header) { start = i; break; }
+  }
+  if (start < 0) return null;
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i++) {
+    if (/^\s*\[.*\]\s*$/.test(lines[i])) { end = i; break; }
+  }
+  return { start, end };
+}
+
+function firstSectionLine(lines) {
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\s*\[.*\]\s*$/.test(lines[i])) return i;
+  }
+  return lines.length;
+}
+
+function tomlString(value) {
+  return `"${String(value).replace(/\\/g, '/').replace(/"/g, '\\"')}"`;
+}
+
+// 纯函数：把官方 provider 的 base_url 指向本机路由，并在顶层加 model_catalog_json。
+export function patchConfigForRouter(text, { port = CODEX_ROUTER_DEFAULT_PORT, catalogPath, providerSection = OFFICIAL_PROVIDER_SECTION } = {}) {
+  const eol = String(text).includes('\r\n') ? '\r\n' : '\n';
+  const lines = String(text).split(/\r?\n/);
+  const range = findSectionRange(lines, providerSection);
+  if (!range) return { ok: false, error: `config.toml 里找不到 [${providerSection}] 段，暂不支持自动开启` };
+  const routerBase = ROUTER_BASE_URL(port);
+  let originalBaseUrl = '';
+  let baseReplaced = false;
+  for (let i = range.start + 1; i < range.end; i++) {
+    const m = lines[i].match(/^(\s*base_url\s*=\s*)(.*)$/);
+    if (m) {
+      if (!originalBaseUrl) originalBaseUrl = String(m[2]).trim().replace(/^["']|["']$/g, '');
+      lines[i] = `${m[1]}${tomlString(routerBase)}`;
+      baseReplaced = true;
+    }
+  }
+  if (!baseReplaced) {
+    lines.splice(range.start + 1, 0, `base_url = ${tomlString(routerBase)}`);
+    originalBaseUrl = CODEX_ROUTER_OFFICIAL_BASE;
+  }
+  // 顶层 model_catalog_json：已有就替换，没有就插在第一个 [section] 之前。
+  const topEnd = firstSectionLine(lines);
+  let catalogSet = false;
+  for (let i = 0; i < topEnd; i++) {
+    if (/^\s*model_catalog_json\s*=/.test(lines[i])) {
+      lines[i] = `model_catalog_json = ${tomlString(catalogPath)}`;
+      catalogSet = true;
+    }
+  }
+  if (!catalogSet) lines.splice(topEnd, 0, `model_catalog_json = ${tomlString(catalogPath)}`);
+  return { ok: true, text: lines.join(eol), originalBaseUrl, providerSection, routerBase };
+}
+
+export function revertConfigFromRouter(text, { port = CODEX_ROUTER_DEFAULT_PORT, catalogPath, originalBaseUrl, providerSection = OFFICIAL_PROVIDER_SECTION } = {}) {
+  const eol = String(text).includes('\r\n') ? '\r\n' : '\n';
+  const lines = String(text).split(/\r?\n/);
+  const routerBase = ROUTER_BASE_URL(port);
+  let restored = false;
+  const range = findSectionRange(lines, providerSection);
+  if (range) {
+    for (let i = range.start + 1; i < range.end; i++) {
+      const m = lines[i].match(/^(\s*base_url\s*=\s*)(.*)$/);
+      if (m && String(m[2]).trim().replace(/^["']|["']$/g, '') === routerBase) {
+        lines[i] = `${m[1]}${tomlString(originalBaseUrl || CODEX_ROUTER_OFFICIAL_BASE)}`;
+        restored = true;
+      }
+    }
+  }
+  let catalogCleared = false;
+  if (catalogPath) {
+    const topEnd = firstSectionLine(lines);
+    for (let i = 0; i < topEnd; i++) {
+      const m = lines[i].match(/^\s*model_catalog_json\s*=\s*(.*)$/);
+      if (m && String(m[1]).trim().replace(/^["']|["']$/g, '').replace(/\\/g, '/') === String(catalogPath).replace(/\\/g, '/')) {
+        lines.splice(i, 1);
+        catalogCleared = true;
+        break;
+      }
+    }
+  }
+  return { ok: restored || catalogCleared, text: lines.join(eol), restoredBaseUrl: restored, catalogCleared };
+}
+
+// 读官方模型列表：优先桌面/CLI 的 models_cache（挑模型最多的那个），排除 deepseek 条目。
+export function loadOfficialModels(codexHome = path.join(os.homedir(), '.codex')) {
+  const candidates = [];
+  for (const name of readdirSync(codexHome)) {
+    if (!/^models_cache.*\.json$/.test(name)) continue;
+    try {
+      const data = JSON.parse(readFileSync(path.join(codexHome, name), 'utf8'));
+      const models = Array.isArray(data.models) ? data.models : [];
+      candidates.push({ name, models });
+    } catch {}
+  }
+  candidates.sort((a, b) => b.models.length - a.models.length);
+  const best = candidates[0];
+  if (!best) return { source: '', models: [] };
+  return { source: best.name, models: best.models.filter(m => m && m.slug && !/^deepseek/i.test(String(m.slug))) };
+}
+
+export function loadDeepSeekModels(file = path.join(MODULE_DIR, 'codex-deepseek-models.json')) {
+  try {
+    const data = JSON.parse(readFileSync(file, 'utf8'));
+    return Array.isArray(data.models) ? data.models : [];
+  } catch {
+    return [];
+  }
+}
+
+// 合并目录：官方模型 + DeepSeek 模型（去重；DeepSeek 条目去掉 minimal_client_version，避免小版本客户端把条目过滤掉）。
+export function buildMergedCatalog({ codexHome = path.join(os.homedir(), '.codex'), deepSeekModelsFile, now = Date.now() } = {}) {
+  const official = loadOfficialModels(codexHome);
+  const deepseek = loadDeepSeekModels(deepSeekModelsFile).map((m) => {
+    const copy = { ...m };
+    delete copy.minimal_client_version;
+    return copy;
+  });
+  // 兼容性归一化：
+  //  - model_catalog_json 要求每个条目带 base_instructions 字符串，而 models_cache 里的新条目只有 model_messages.instructions_template；
+  //    缺 base_instructions 就整份目录被 Codex 拒收（"Invalid configuration" / missing field 就是这么来的）。
+  //  - Codex 0.142 的目录解析只认 text/image 两种输入模态（更新的模型带 audio 会被整份拒收）。
+  const normalizeModel = (m) => {
+    if (Array.isArray(m.input_modalities)) {
+      const filtered = m.input_modalities.filter(x => x === 'text' || x === 'image');
+      m.input_modalities = filtered.length ? filtered : ['text'];
+    }
+    if (typeof m.base_instructions !== 'string' || !m.base_instructions.trim()) {
+      const fromMessages = m.model_messages && (m.model_messages.instructions_template || m.model_messages.persistent_instructions);
+      m.base_instructions = typeof fromMessages === 'string' && fromMessages.trim()
+        ? fromMessages
+        : 'You are Codex, a coding agent. Follow the user instructions carefully and use the available tools when helpful.';
+    }
+    if (typeof m.supports_reasoning_summaries !== 'boolean') m.supports_reasoning_summaries = true;
+    // 目录解析器要的是旧版字段集；models_cache 新格式省掉了几项，这里按默认值补齐。
+    if (typeof m.prefer_websockets !== 'boolean') m.prefer_websockets = false;
+    if (typeof m.supports_parallel_tool_calls !== 'boolean') m.supports_parallel_tool_calls = true;
+    if (!('auto_compact_token_limit' in m)) m.auto_compact_token_limit = null;
+    if (typeof m.reasoning_summary_format !== 'string') m.reasoning_summary_format = 'experimental';
+    return m;
+  };
+  const seen = new Set();
+  const models = [];
+  for (const item of [...official.models, ...deepseek]) {
+    const slug = String(item.slug || '');
+    if (!slug || seen.has(slug)) continue;
+    seen.add(slug);
+    models.push(normalizeModel({ ...item }));
+  }
+  return {
+    catalog: { generated_at: new Date(now).toISOString(), generated_by: 'Codex Companion codex-router', models },
+    officialSource: official.source,
+    officialCount: official.models.length,
+    deepSeekCount: deepseek.length,
+  };
+}
+
+export function enableRouterSetup({ codexHome = path.join(os.homedir(), '.codex'), stateDir = defaultStateDir(), port = CODEX_ROUTER_DEFAULT_PORT } = {}) {
+  const configPath = path.join(codexHome, 'config.toml');
+  const catalogPath = catalogPathFor(stateDir);
+  mkdirSync(stateDir, { recursive: true });
+  const built = buildMergedCatalog({ codexHome });
+  if (!built.officialCount) return { ok: false, error: '没找到官方模型列表（models_cache*.json），先正常启动一次 Codex 再试' };
+  writeFileSync(catalogPath, JSON.stringify(built.catalog, null, 2), 'utf8');
+  const before = readFileSync(configPath, 'utf8');
+  const patched = patchConfigForRouter(before, { port, catalogPath });
+  if (!patched.ok) return patched;
+  writeFileSync(path.join(stateDir, 'codex-config.before-router.toml'), before, 'utf8');
+  writeFileSync(configPath, patched.text, 'utf8');
+  const state = {
+    enabled: true,
+    enabledAt: new Date().toISOString(),
+    codexHome,
+    port,
+    catalogPath,
+    providerSection: patched.providerSection,
+    originalBaseUrl: patched.originalBaseUrl,
+    routerBase: patched.routerBase,
+    officialModels: built.officialCount,
+    deepSeekModels: built.deepSeekCount,
+  };
+  writeFileSync(statePathFor(stateDir), JSON.stringify(state, null, 2), 'utf8');
+  return { ok: true, ...state, officialSource: built.officialSource };
+}
+
+export function disableRouterSetup({ codexHome = path.join(os.homedir(), '.codex'), stateDir = defaultStateDir() } = {}) {
+  const stateFile = statePathFor(stateDir);
+  let state = null;
+  try { state = JSON.parse(readFileSync(stateFile, 'utf8')); } catch {}
+  if (!state || !state.enabled) return { ok: true, alreadyDisabled: true };
+  const configPath = path.join(codexHome, 'config.toml');
+  const before = readFileSync(configPath, 'utf8');
+  const reverted = revertConfigFromRouter(before, {
+    port: state.port, catalogPath: state.catalogPath,
+    originalBaseUrl: state.originalBaseUrl, providerSection: state.providerSection,
+  });
+  writeFileSync(configPath, reverted.text, 'utf8');
+  writeFileSync(stateFile, JSON.stringify({ ...state, enabled: false, disabledAt: new Date().toISOString() }, null, 2), 'utf8');
+  return { ok: true, restoredBaseUrl: reverted.restoredBaseUrl, catalogCleared: reverted.catalogCleared };
+}
+
+export function readRouterSetupState({ stateDir = defaultStateDir() } = {}) {
+  try { return JSON.parse(readFileSync(statePathFor(stateDir), 'utf8')); } catch { return { enabled: false }; }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const cmd = String(process.argv[2] || 'status').toLowerCase();
+  let result;
+  if (cmd === 'enable') result = enableRouterSetup();
+  else if (cmd === 'disable') result = disableRouterSetup();
+  else if (cmd === 'build-catalog') {
+    const built = buildMergedCatalog();
+    console.log(JSON.stringify({ ok: true, officialSource: built.officialSource, officialCount: built.officialCount, deepSeekCount: built.deepSeekCount }, null, 2));
+    process.exit(0);
+  } else result = readRouterSetupState();
+  console.log(JSON.stringify(result, null, 2));
+  if (cmd === 'enable' && result.ok) console.log('已开启：请彻底退出并重新打开 Codex（桌面版要连托盘一起退）。');
+  if (cmd === 'disable' && result.ok) console.log('已还原为官方直连：请彻底退出并重新打开 Codex。');
+  if (result && result.ok === false) process.exit(1);
+}

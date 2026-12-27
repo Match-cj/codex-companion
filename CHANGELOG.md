@@ -1,3 +1,51 @@
+## [1.0.145] - 2026-12-27
+- **修复托管同一对话连发两条「继续推进项目」**。起因——用户截图反馈自动推进话术发了两遍。查本机 `server.stdout.log` 确认 11:25 换号后同一轮 15 秒巡检里两条前台发送路径并发命中同一对话：`[caretaker front-advance] sent in foreground`（切号后推进）与 `[quota resume] continued in foreground after quota recovery`（额度恢复续跑）。
+- 根因：`desktop-advance.mjs` 的 90 秒冷却 `markAdvanced` 只在**发送完成后**才写，而 `checkCaretakerQuota()` 与 `checkQuotaResume()` 在巡检里并行启动、各自独立；两条几乎同时通过 `advanceDue`，再排进全局串行队列依次发出——串行锁只防并发抢输入框，不防重复发送。
+- 修法：①新增 `claimAdvance`，在入队**之前**预约冷却，第二条直接 `skipped='cooldown'`；发送失败用 `releaseAdvance` 按预约时间戳精确释放，下轮可重试；②`runAdvance` 加队列内「同目标 + 同话术」去重，双保险。
+- 验收：`tests/desktop-advance.test.mjs` 新增 3 项可证伪测试（同一对话并发只发一次 / 失败释放冷却 / 同目标去重且不同对话不受影响），全量 555 项通过、浮窗自检零错。
+
+## [1.0.144] - 2026-12-26
+- **右键托管菜单精简归类：开/关与所有时间收一起，保留额度开关与百分比收一起**。起因——用户反馈菜单项太多，且「开就是马上开，其他时间设置其实是同一件事」。
+- 「托管」一级菜单从 11 项降到 8 项：第一项变成动作式 `立即开始托管（不限制（全天））` / `结束托管（还剩 X小时Y分）`，点一下立刻生效、不再弹确认框；第二项 `托管时间：本次 …` 把「不限制/1/2/4/8 小时/托管到几点…/自定义小时数…」与「每天定时托管」「每天定时时段…」（右键直接填 22:00-08:00，不用进完整页面）收在同一组。
+- `保留额度：不保留 / 每工作日留 10%` 改为单选子菜单：不保留额度 / 每工作日留 10% / 20% / 30% / 自定义百分比…（填 0 等于不保留），选一次即开/关并记住，不再「先勾选弹框、再进另一项改数字」。
+- 开关状态缓存在菜单 Tag 上，点开菜单与点击动作不再额外发状态请求，避免右键卡顿。全量 552 项通过、浮窗 `-SelfTest` 全 true 且 RuntimeErrors=0（BOM EFBBBF 完好）。
+
+## [1.0.143] - 2026-12-26
+- **手动托管支持「本次跑多久 / 托管到几点」，右键直接设；保留额度勾选时直接填百分比**。起因——用户要的不是每天固定夜间时段，而是「这次点开托管就按我设的时间跑，到点自己收」，而且完整页面很久没打开，所有设置都得在右键完成。
+- 右键「托管 → 本次托管时长」子菜单：`不限制（全天）` / `1 小时` / `2 小时` / `4 小时` / `8 小时` / `托管到几点…`（北京时间 HH:MM，过了算明天）/ `自定义小时数…`（支持 1.5 这样的小数）。选一次即记住，下次手动开托管沿用；正在托管中改时长从现在重新计时。总开关菜单实时显示「已开启（还剩 3小时20分）」，到点自动退出并走既有托管退出提醒与报告。截止时间落盘，重启不会逃避到点退出。
+- 与「夜间托管到点开启」严格隔离：自动排程开的那次不写本次时长、仍按每天起止时段出点关；完整网页托管区同步加同源设置，且只有改动时长字段才重算倒计时，保存其它开关不会误改。
+- 右键「保留额度」勾选时弹输入框直接填「每个工作日留多少 %」（0～100，默认 10），Header 显示当前百分比，另加「修改保留额度百分比…」随时改，不再需要进完整页面。
+- 验收：新增 `caretaker-session.mjs` + `tests/caretaker-session.test.mjs` 10 项（小时/到几点/跨午夜精确到整分/互斥/自动排程隔离/校验/前后端接线）；全量 552 项通过、浮窗 `-SelfTest` 全 true 且 RuntimeErrors=0（新增 `SessionLimitLabelPass`/`SessionRemainingLabelPass`/`SessionMenuPass`）。修复 PS5.1 双引号内 `$h小时` 被当中文变量名的坑，改用 `${h}`。
+
+## [1.0.142] - 2026-12-26
+- **内置极简「混合模型路由」：同一个 Codex 里 GPT 和 DeepSeek 同列一个模型选择器，点哪个走哪个**。用户拍板先按极简方案开工（只支持官方 + DeepSeek，后面有需要再扩）。Companion 常驻进程里起一个本机网关 `127.0.0.1:17842`（跟着 Companion 由计划任务拉起、5 分钟自愈），按请求体 `model` 名分流：`deepseek*` → DeepSeek API（`~/.codex/config.toml` 的 `[model_providers.deepseek]` base_url + Key），其余 → ChatGPT 官方 `chatgpt.com/backend-api/codex`（带 Codex 自己发的登录凭据，没带就读 `~/.codex/auth.json` 兜底）。只转发不转协议（DeepSeek 官方已支持 Responses API）。官方出站优先走系统代理（读注册表）再直连；DeepSeek 先直连再代理。
+- 开关：项目根目录双击 `启用 Codex 混合模型.bat` / `恢复 Codex 官方直连.bat`（对应 `codex-router-setup.mjs enable|disable`）。开启只改两处：`[model_providers.chatgpt-http]` 的 `base_url` 指向 `http://127.0.0.1:17842/v1`，顶层加 `model_catalog_json` 指向生成的合并模型目录（官方模型 + `deepseek-flash` / `deepseek-v4-pro`）；原配置备份在 `%APPDATA%\CodexCompanion\codex-config.before-router.toml`，关闭时原样还原。改完需彻底退出并重开 Codex。
+- 合并模型目录的坑（之前 401 那次的根因）：`model_catalog_json` 解析要求每个条目带 `base_instructions`、`supports_reasoning_summaries`、`supports_parallel_tool_calls` 等字段（`models_cache` 新格式省掉了），且输入模态只认 `text/image`（带 `audio` 会整份拒收）；`buildMergedCatalog` 已统一补齐/归一化。
+- `codex-mode.mjs`：识别本机路由 `base_url`（`routed`），按当前模型名判模式（`deepseek*` 才暂停官方额度托管，GPT 仍算官方），避免开了路由后托管被误停；`/api/status` 新增 `codexRouter`（running / port / baseUrl / lastRoute / stats / lastError）。新增直接依赖 `https-proxy-agent@5.0.1`（原本就在 node_modules 里，lock 里登记为直接依赖）。
+- 验收：新增 `tests/codex-router.test.mjs` 9 项（分流 / 鉴权替换 / 凭证兜底 / 错误码 / 配置往返 / 目录合并 / 路由模式判定）；全量 542 项通过、浮窗自检通过。真机端到端（临时 CODEX_HOME，不碰真实配置）：npm CLI 0.142.0 与桌面版引擎 0.180.0 各跑一遍 `gpt-6.2-sol` 与 `deepseek-flash`，四个请求全 200 返回 OK，路由统计 official:1 / deepseek:1 / errors:0。
+
+## [1.0.141] - 2026-12-26
+- **浮窗 DeepSeek 卡片精简成三行、图标化，一眼看懂**。起因——用户反馈浮窗里的 DeepSeek 文字信息太多。现在：标题只留状态点 + `DeepSeek`（正在用 DeepSeek 时点为绿、右侧黄字 `⏸ 官方托管暂停`）；余额 `¥96.59` 与 `今日 ¥0.00` 同一行左右对齐；第三行 `⏱ 12/25 14:22 · 36.4万 tok`。
+- 原来的「近 7 天本机用量」「上次使用…tokens」长句和整段说明文字从卡片上移除，全部收进卡片/元素 tooltip（悬停仍能看到完整口径与「官方额度驱动的自动切号/预热/额度恢复续跑已暂停」的说明）；余额刷新失败缩成 `⚠ 余额刷新失败` 并带明细 tooltip；圆环与悬停不变。
+- 验收：浮窗 `-SelfTest` 全项通过（`DeepSeekViewPass` / `DeepSeekIdleViewPass` / `DeepSeekRingShown` / `DeepSeekRingRestored`，0 运行错误）；`tests/deepseek-mode.test.mjs` 同步改为断言精简版（含反面断言旧长标题、说明行不再出现）；全量 `npm test` 533 项通过。
+
+## [1.0.140] - 2026-12-26
+- **账号面板现在一屏显示官方双号 + DeepSeek，不用先切模型才能看到 DeepSeek 余额**。起因——用户要在使用 Codex 时就跟看官方账号一样看到 DeepSeek 的余额、今日用量、上次用量，方便判断什么时候切过去；v1.0.139 只在当前模型是第三方时显示，切回 GPT 就藏起来。
+- 服务端 `refreshDeepSeekState` 改为**始终**读取 DeepSeek 余额/用量（60 秒节流，不再被 `isThirdPartyMode()` 重置清空）；新增 `codex-mode.mjs` 的 `readDeepSeekEndpoint`，从 `[model_providers.deepseek]` 的 `experimental_bearer_token` / `env_key` 或环境变量取 Key 与 base_url，与当前模型解耦；`/api/status` 的 `deepseek` 新增 `configured` / `available` / `active` 字段。
+- `deepseek-usage.mjs` 新增 `lastTurn`（最近一次 token 用量：时间、输入/缓存/输出/合计）；浮窗详情与网页账号卡新增 **DeepSeek API（备用）** 卡：余额、今日花费、近 7 天本机用量、上次使用时间与上次 tokens；当前真的在用 DeepSeek 时标「当前使用 · 官方双号托管已暂停」，用官方时标「备用」并提示额度用尽可切过去。
+- 悬停 tooltip 也常驻一行 DeepSeek 余额与今日花费；网页顶部统计卡新增 DeepSeek 余额卡；圆环行为不变：只有当前模型确实是 DeepSeek 时才改为余额、且不画百分比弧，官方模式圆环仍看官方额度。
+- 顺带修复本机 Codex 401：`models.json` 被手改成不合法目录（缺少 `base_instructions`）且 `model_catalog_json` 指向它，导致 Codex 配置加载失败回退默认、官方请求 401；已备份原文件并移除该引用，`codex login status` 恢复 `Logged in using ChatGPT`，最小 `codex exec` 实测返回 OK。备份在 `~/.codex/config.toml.bak-before-401fix-20261226-101727` 与 `~/.codex/models.json.broken-20261226-101727`。
+- 验收：`tests/deepseek-mode.test.mjs` 扩到 10 项（含“官方模式下仍刷新/展示 DeepSeek”“上次用量”“策略与页面断言”），全量 `npm test` 与浮窗 `-SelfTest` 通过。
+
+## [1.0.139] - 2026-12-26
+- **接第三方模型（如 DeepSeek API）时不再看错额度，并显示真实余额与用量**。起因——用户把 Codex 切到 `deepseek-flash`（DeepSeek API Key 按量计费）后，Companion 仍只读 OpenAI 官方 5 小时 / 每周额度，圆环、自动切号、自动预热、额度恢复续跑全在看一个没被消耗的官方额度，存在误切号、白预热、误判恢复的风险。
+- 新增 `codex-mode.mjs`：读 `~/.codex/config.toml` 的 `model` / `model_provider` / `preferred_auth_method` 与供应商段，识别当前是「官方订阅」还是「第三方模型」；配置改动后自动重判，切回官方模型自动恢复原有托管。
+- 新增 `deepseek-balance.mjs`：调 DeepSeek 官方 `GET /user/balance` 取真实余额（实测返回 ¥96.59 CNY）；官方**没有账户级用量接口**，所以真实花费用「余额快照差值」计算（今日花费 / 距上次花费，充值不算花费），快照写 `%APPDATA%\CodexCompanion\deepseek-balance-history.jsonl` 并自动裁剪；余额阈值配色 ≤¥10 红、≤¥30 黄。
+- 新增 `deepseek-usage.mjs`：从本机 Codex 会话日志统计第三方模型近 7 天与本日 token 用量（输入 / 缓存命中 / 输出，只统计对应 provider 的会话，不混入官方会话）。
+- 第三方模式下：**暂停官方额度驱动的自动切号、自动预热、额度恢复续跑与额度用尽回看登记**；任务完成自动推进等与额度无关的托管能力不变；「立即刷新额度」改为刷新 DeepSeek 余额（秒级反馈），不再定时拉官方额度。
+- 浮窗与网页：圆环显示 DeepSeek 余额（不画百分比弧，避免假装有总额度上限）、按余额阈值变色；悬停与详情面板、网页账号区显示「第三方模型 / 余额 / 今日花费 / 近 7 天本机用量」并明确标注「官方双号额度托管已暂停，切回官方模型后自动恢复」。
+- 可证伪验收：新增 `tests/deepseek-mode.test.mjs` 9 项（模式识别、余额解析与 401/断网降级、快照花费与充值不计费、本地会话 token 统计、托管保护断言、浮窗/网页渲染断言）；全量测试与浮窗自检通过。
+
 ## [1.0.138] - 2026-12-24
 - **修复换号后自动切号成功、却没有自动发送「继续」**。起因——用户截图：托管下另一个号额度恢复后自动切了号，但 Codex 对话停在「你已达到使用上限」，输入框空、没有继续推进。查实服务端日志三次前台推进全部报 `timeout waiting for codex composer (target=True edit=True send=False)`，待续跑登记一直没清。根因：新版 Codex 输入框为空时右下角是语音按钮、发送按钮不显示/不可用，而 `Desktop Advance.ps1` 原先「先找发送按钮、找到后才写话术」，于是在空输入框上死等发送按钮超时，从没走到写话术那一步。
 - 修法：脚本改为**先把推进话术写入输入框、再重新找发送按钮**，写入前记住原内容；若最终仍超时，把输入框恢复原值，不留半截话术。保持纯 ASCII、深链唤醒、串行队列与原有回滚逻辑不变。

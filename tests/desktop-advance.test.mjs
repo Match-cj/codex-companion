@@ -66,13 +66,15 @@ test('server wires foreground advance into caretaker quota switch', () => {
   );
   assert.match(quotaSwitchBlock, /advanceCaretakerInForeground\(\)/);
   assert.doesNotMatch(quotaSwitchBlock, /continueThreadFromFeishu\(lastId/);
+  // 切号推进与额度恢复续跑共用同一个 wakeThreadId，保证冷却和队列去重对齐。
+  assert.match(server, /const canonical = canonicalCodexThreadId\(config\.lastActiveThreadId\) \|\| '';\s*const result = await foregroundAdvanceThread\(\{[\s\S]{0,220}wakeThreadId: canonical/);
 });
 
 test('deep-link wakes the exact thread before foreground send, no title gate', () => {
   const mjs = fs.readFileSync(new URL('../desktop-advance.mjs', import.meta.url), 'utf8');
   // wakeThreadId is threaded through both helpers and passed to the script.
   assert.match(mjs, /export async function foregroundAdvanceThread\(\{[\s\S]{0,300}wakeThreadId = ''/);
-  assert.match(mjs, /runAdvance\(\{[^}]*wakeThreadId/);
+  assert.match(mjs, /run\(\{[^}]*wakeThreadId/);
   assert.match(mjs, /'-WakeThreadId', String\(wakeThreadId\)/);
 
   const ps1 = fs.readFileSync(new URL('../Desktop Advance.ps1', import.meta.url), 'utf8');
@@ -117,7 +119,7 @@ test('runAdvance goes through the serialized queue, and script rolls back unsent
   const mjs = fs.readFileSync(new URL('../desktop-advance.mjs', import.meta.url), 'utf8');
   assert.match(mjs, /let foregroundQueue = Promise\.resolve\(\)/);
   assert.match(mjs, /function enqueueForeground\(task\)/);
-  assert.match(mjs, /export function runAdvance\(args = \{\}\) \{\s*return enqueueForeground\(\(\) => spawnAdvance\(args\)\)/);
+  assert.match(mjs, /export function runAdvance\(args = \{\}\) \{[\s\S]{0,260}return enqueueForeground\(async \(\) => \{/);
   assert.match(mjs, /foregroundQueue = run\.catch/);
 
   const ps1 = fs.readFileSync(new URL('../Desktop Advance.ps1', import.meta.url), 'utf8');
@@ -140,4 +142,49 @@ test('foreground send stages the prompt before waiting for the Send button and r
   const stagedAt = ps1.indexOf("stage = 'staged-before-send'");
   const waitAt = ps1.indexOf("stage = 'composer'");
   assert.ok(stagedAt > 0 && waitAt > stagedAt);
+});
+
+// 2026-12-27: 换号前台推进与额度恢复续跑在同一轮 15s 巡检里并发触发，
+// 两条路径曾双双通过 advanceDue、排进串行队列连发同一句「继续推进项目」。
+// 验收标准：同一对话并发调用只真正发送一次；失败释放冷却以便下轮重试。
+test('concurrent foreground advances on one thread send only once', async () => {
+  const { foregroundAdvanceThread } = mod;
+  mod.resetAdvanceState();
+  let sends = 0;
+  const slowRunner = async () => {
+    sends++;
+    await new Promise(r => setTimeout(r, 20));
+    return { ok: true, event: { type: 'result', success: true, verified: 'sent' } };
+  };
+  const args = { config: {}, threadKey: '01a28286-thread', prompt: '继续推进项目', desktopOpen: true, run: slowRunner };
+  const [a, b] = await Promise.all([foregroundAdvanceThread(args), foregroundAdvanceThread(args)]);
+  assert.equal(sends, 1);
+  assert.equal(a.ok, true);
+  assert.equal(b.ok, false);
+  assert.equal(b.skipped, 'cooldown');
+});
+
+test('failed foreground advance releases the claimed cooldown', async () => {
+  const { foregroundAdvanceThread } = mod;
+  mod.resetAdvanceState();
+  let sends = 0;
+  const failing = async () => { sends++; return { ok: false, skipped: 'desktop-busy' }; };
+  const succeeding = async () => { sends++; return { ok: true, event: { type: 'result', success: true, verified: 'sent' } }; };
+  const base = { config: {}, threadKey: 'thread-recover', prompt: '继续推进项目', desktopOpen: true };
+  const first = await foregroundAdvanceThread({ ...base, run: failing });
+  assert.equal(first.ok, false);
+  assert.equal(mod.advanceDue('thread-recover'), true);
+  const second = await foregroundAdvanceThread({ ...base, run: succeeding });
+  assert.equal(second.ok, true);
+  assert.equal(sends, 2);
+});
+
+test('queue dedupes an identical prompt for the same target but allows other threads', () => {
+  const { foregroundQueueKey, runAdvance } = mod;
+  assert.equal(foregroundQueueKey({ prompt: 'p', wakeThreadId: 't1' }), foregroundQueueKey({ prompt: 'p', wakeThreadId: 't1' }));
+  assert.notEqual(foregroundQueueKey({ prompt: 'p', wakeThreadId: 't1' }), foregroundQueueKey({ prompt: 'p', wakeThreadId: 't2' }));
+  assert.notEqual(foregroundQueueKey({ prompt: 'p1', wakeThreadId: 't1' }), foregroundQueueKey({ prompt: 'p2', wakeThreadId: 't1' }));
+  const mjs = fs.readFileSync(new URL('../desktop-advance.mjs', import.meta.url), 'utf8');
+  assert.match(mjs, /pendingSends\.has\(key\)/);
+  assert.match(mjs, /export function runAdvance/);
 });

@@ -59,9 +59,14 @@ import { DEFAULT_FEED as DEFAULT_UPDATE_FEED, MANIFEST_NAME as UPDATE_MANIFEST_N
 import { protectCredential, unprotectCredential } from './credential-crypto.mjs';
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 import { taskEndRefreshDue, TASK_END_REFRESH_GAP_MS } from './task-end-quota-refresh.mjs';
+import { readCodexMode, readDeepSeekEndpoint } from './codex-mode.mjs';
+import { applySessionLimitOnSettingsChange, caretakerSessionDue, describeSessionLimit, formatSessionRemaining } from './caretaker-session.mjs';
+import { createCodexRouter, CODEX_ROUTER_DEFAULT_PORT } from './codex-router.mjs';
+import { getDeepSeekApiKey, fetchDeepSeekBalance, readBalanceHistory, appendBalanceSnapshot, computeBalanceSpend, balanceTone } from './deepseek-balance.mjs';
+import { summarizeSessionUsage } from './deepseek-usage.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.138';
+const APP_VERSION = '1.0.145';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -161,6 +166,11 @@ const defaultConfig = {
   caretakerEnd: '08:00',
   caretakerWeeklyReserveEnabled: false, // 2026-12-21：切号时给目标号留周额度的开关。默认关＝见底就切、不卡周额度；开＝按每工作日数字留。改名「保留额度」，不再叫"给同事留"。
   caretakerWeeklyReservePerWorkday: 10, // 「保留额度」打开时：每个工作日给目标号留的周额度%
+  // 手动托管「本次时长 / 托管到几点」（2026-12-26）：0=不限（全天），右键可直接改，改一次后记住。
+  caretakerSessionLimitMinutes: 0,      // 手动开托管后持续多少分钟自动退出；0=不限
+  caretakerSessionUntil: '',            // 或「托管到几点」HH:MM（北京时间，支持跨午夜），与上面互斥
+  caretakerSessionLimitEndsAt: 0,       // 本次手动托管的截止时间戳（ms），落盘防重启逃逸
+  caretakerSessionLimitStartedAt: 0,
   caretakerPrimaryReserve: 30,       // 切号目标号至少要留的 5h 额度%
   caretakerMaxIdleRounds: 2,         // 连续几轮没有实质产出就停，防对着重连空烧
   // 队列跑空收口（2026-12-19 重做）：判据换成客观「进行中/排队任务数」，不再猜回复文字。
@@ -254,6 +264,11 @@ function publicConfig() {
     caretakerEnd: config.caretakerEnd || '08:00',
     caretakerWeeklyReserveEnabled: config.caretakerWeeklyReserveEnabled === true,
     caretakerWeeklyReservePerWorkday: Number(config.caretakerWeeklyReservePerWorkday ?? 10),
+    caretakerSessionLimitMinutes: Number(config.caretakerSessionLimitMinutes || 0),
+    caretakerSessionUntil: String(config.caretakerSessionUntil || ''),
+    caretakerSessionLimitEndsAt: Number(config.caretakerSessionLimitEndsAt || 0),
+    caretakerSessionRemainingMs: Number(config.caretakerSessionLimitEndsAt || 0) > 0
+      ? Math.max(0, Number(config.caretakerSessionLimitEndsAt) - Date.now()) : 0,
     caretakerPrimaryReserve: Number(config.caretakerPrimaryReserve ?? 30),
     caretakerMaxIdleRounds: Number(config.caretakerMaxIdleRounds ?? 2),
     autoWarmupEnabled: config.autoWarmupEnabled === true,
@@ -2607,6 +2622,14 @@ function startManualQuotaRefresh() {
     if (manualQuotaRefresh.startedAt !== startedAt || !manualQuotaRefresh.running) return;
     manualQuotaRefresh = { running: false, startedAt, finishedAt: Date.now(), error: error || '' };
   };
+  // 官方模式刷新时顺手把 DeepSeek 余额也刷新（账号面板要同时显示两者）；
+  // 第三方模式下仍只取 DeepSeek 余额，不碰官方额度接口（秒级反馈）。
+  if (isThirdPartyMode()) {
+    refreshDeepSeekState(true).then(state => finish(state.error || ''), error => finish(humanError(error)));
+    setTimeout(() => finish('刷新用时较长，已按现有数据继续。'), 30000).unref?.();
+    return { ...manualQuotaRefresh, started: true };
+  }
+  refreshDeepSeekState(true).catch(error => console.error('[deepseek balance]', error.message));
   refreshAccounts({ forceNative: true, awaitNative: true }).then(() => finish(''), error => {
     console.error('[click refresh]', error.message);
     finish(humanError(error));
@@ -2625,6 +2648,91 @@ function refreshQuotaOnTaskEnd() {
   const result = startManualQuotaRefresh();
   if (result?.started) console.log('[task-end quota refresh] started');
   return true;
+}
+// ---- 当前 Codex 模型模式 + DeepSeek 余额/用量（2026-12-26）----
+// 用户主要在 Codex 官方额度用尽时切到 DeepSeek API；此前 Companion 只读官方额度，
+// 切到 DeepSeek 后圆环与切号/预热/续跑都在看没被消耗的官方额度。这里按当前模式分流：
+// 第三方模式下暂停官方额度驱动的托管决策，并显示 DeepSeek 真实余额与本地 token 用量。
+// 顶层只放零开销的可变状态：测试会用 vm 抽这段代码跑，不能在顶层调用 path/readCodexMode。
+const DEEPSEEK_HISTORY_FILE = 'deepseek-balance-history.jsonl';
+let codexMode = null;
+let deepSeekState = { balance: null, spend: null, usage: null, error: null, refreshedAt: 0, configured: false };
+let deepSeekRefreshInFlight = false;
+function deepseekHistoryPath() { return path.join(appDir, DEEPSEEK_HISTORY_FILE); }
+let codexRouterInstance = null;
+function publicCodexRouterState() {
+  const st = codexRouterInstance ? codexRouterInstance.state : null;
+  if (!st) return { running: false, port: CODEX_ROUTER_DEFAULT_PORT, baseUrl: `http://127.0.0.1:${CODEX_ROUTER_DEFAULT_PORT}/v1` };
+  return {
+    running: Boolean(st.listening),
+    port: st.port,
+    baseUrl: `http://127.0.0.1:${st.port}/v1`,
+    lastRoute: st.lastRoute || null,
+    stats: st.stats,
+    lastError: st.lastError || null,
+  };
+}
+function isThirdPartyMode() { return Boolean(codexMode && codexMode.mode === 'third_party'); }
+function isDeepSeekActiveMode(mode = codexMode) {
+  if (!mode || mode.mode !== 'third_party') return false;
+  const provider = String(mode.provider || '').toLowerCase();
+  const model = String(mode.model || '').toLowerCase();
+  return provider === 'deepseek' || model.startsWith('deepseek');
+}
+function publicDeepSeekState() {
+  const mode = codexMode || { mode: 'official', provider: 'openai', model: '', label: 'ChatGPT 官方订阅' };
+  const balance = deepSeekState.balance
+    ? { ...deepSeekState.balance, tone: balanceTone(deepSeekState.balance.totalBalance) }
+    : null;
+  return {
+    configured: Boolean(deepSeekState.configured),
+    available: Boolean(balance || deepSeekState.error || deepSeekState.configured),
+    active: isDeepSeekActiveMode(mode),
+    mode: mode.mode,
+    provider: mode.provider,
+    model: mode.model,
+    label: mode.label,
+    officialCaretakerPaused: isThirdPartyMode(),
+    balance,
+    spend: deepSeekState.spend,
+    usage: deepSeekState.usage,
+    error: deepSeekState.error,
+    refreshedAt: deepSeekState.refreshedAt,
+  };
+}
+async function refreshDeepSeekState(force = false) {
+  if (deepSeekRefreshInFlight) return publicDeepSeekState();
+  const nextMode = readCodexMode();
+  const prevMode = codexMode || {};
+  const modeChanged = nextMode.configMtimeMs !== prevMode.configMtimeMs || nextMode.mode !== prevMode.mode || nextMode.model !== prevMode.model;
+  codexMode = nextMode;
+  const now = Date.now();
+  // 不管当前 Codex 跑的是官方还是 DeepSeek，都把 DeepSeek 余额/用量读出来，
+  // 这样账号面板能一屏看到官方双号 + DeepSeek，方便判断要不要切。
+  const endpoint = readDeepSeekEndpoint({ env: process.env });
+  deepSeekState.configured = Boolean(endpoint.apiKey);
+  if (!force && !modeChanged && now - deepSeekState.refreshedAt < 60000 && deepSeekState.refreshedAt) return publicDeepSeekState();
+  if (!endpoint.apiKey) {
+    deepSeekState = { balance: null, spend: null, usage: null, error: '没有找到 DeepSeek API Key', refreshedAt: now, configured: false };
+    return publicDeepSeekState();
+  }
+  deepSeekRefreshInFlight = true;
+  try {
+    const result = await fetchDeepSeekBalance({ apiKey: endpoint.apiKey, baseUrl: endpoint.baseUrl, now: Date.now() });
+    if (!result.ok) {
+      deepSeekState = { ...deepSeekState, error: result.message, refreshedAt: now, configured: true };
+    } else {
+      const history = appendBalanceSnapshot(deepseekHistoryPath(), result);
+      const spend = computeBalanceSpend(history, result, now);
+      const usage = summarizeSessionUsage({ provider: 'deepseek', days: 7, now });
+      deepSeekState = { balance: result, spend, usage, error: null, refreshedAt: now, configured: true };
+    }
+  } catch (error) {
+    deepSeekState = { ...deepSeekState, error: error?.message || 'DeepSeek 余额刷新失败', refreshedAt: now, configured: true };
+  } finally {
+    deepSeekRefreshInFlight = false;
+  }
+  return publicDeepSeekState();
 }
 async function refreshAccounts({ forceNative = false, awaitNative = false } = {}) {
   await syncExternalAuthToNativeVault().catch(error => console.error('[external auth sync]', humanError(error)));
@@ -3056,7 +3164,7 @@ function notifyCaretakerStateChange() {
     config.caretakerQueueIdleNotified = false;
     // 没额度时点进托管＝「等额度恢复自动继续刚才那个对话」（2026-12-24 用户拍板）。
     // 只回看最近一个因额度用尽停住的桌面对话；用户随后手动发消息即自动撤销。
-    if (config.caretakerQuotaResumeEnabled !== false) {
+    if (config.caretakerQuotaResumeEnabled !== false && !isThirdPartyMode()) {
       const catchup = quotaResumeCatchupDecision({
         pending: config.caretakerQuotaResumePending,
         recent: config.caretakerQuotaExhaustedRecent,
@@ -3071,7 +3179,11 @@ function notifyCaretakerStateChange() {
     const scheduled = caretakerAutoOpened === true && inCaretakerWindow(config);
     const label = scheduled ? '夜间托管（定时）' : '托管';
     lastCaretakerLabel = label;
-    const window = scheduled ? `${config.caretakerStart || '22:00'}–${config.caretakerEnd || '08:00'}（北京时间）` : '全天（手动开启，立即生效）';
+    const window = scheduled
+      ? `${config.caretakerStart || '22:00'}–${config.caretakerEnd || '08:00'}（北京时间）`
+      : (config.caretakerSessionLimitEndsAt > 0
+        ? `本次 ${describeSessionLimit(config)}，到 ${new Date(config.caretakerSessionLimitEndsAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })} 自动退出`
+        : `${describeSessionLimit(config)}（手动开启，立即生效）`);
     notify(`🟣 已进入${label}（${window}）\n这段时间完成任务后会自动推进下一句、额度见底自动接力切号；需要拿主意的决策卡和锁屏我会立刻提醒你，其余通知先攒着，退出托管时一次性汇报，不打扰你。浮窗圆环中间会显示一个大号紫色「托」字。`, { appName: label, notificationType: 'caretaker_start' }).catch(error => console.error('[caretaker enter notice]', error.message));
   } else {
     // 退出托管＝全部停工，撤销「等额度恢复续跑」的挂账，避免下次进托管翻出旧对话续跑。
@@ -3132,6 +3244,8 @@ function runCaretakerAutoSchedule() {
     if (config.caretakerEnabled !== true) {
       config.caretakerEnabled = true;
       caretakerAutoOpened = true;
+      config.caretakerSessionLimitEndsAt = 0;
+      config.caretakerSessionLimitStartedAt = 0;
       saveConfig().catch(error => console.error('[caretaker auto-open save]', error.message));
       console.log('[caretaker auto-open] 到点自动进入夜间托管（定时）');
     }
@@ -3143,6 +3257,18 @@ function runCaretakerAutoSchedule() {
       console.log('[caretaker auto-close] 出时段自动退出夜间托管（定时）');
     }
   }
+}
+
+// 手动托管「本次时长 / 托管到几点」到点退出（2026-12-26）：15 秒巡检调用。
+// 只关手动开的那次；夜间托管自动开的那次没有截止时间戳，不受影响。
+function runCaretakerSessionLimit() {
+  const due = caretakerSessionDue(config, Date.now());
+  if (!due.due) return;
+  config.caretakerEnabled = false;
+  config.caretakerSessionLimitEndsAt = 0;
+  config.caretakerSessionLimitStartedAt = 0;
+  saveConfig().catch(error => console.error('[caretaker session limit save]', error.message));
+  console.log(`[caretaker session limit] 本次托管 ${formatSessionRemaining(due.durationMs)} 到点，已自动退出`);
 }
 
 // 早间报告已废弃（2026-12-17）：用户要求改成每次退出托管就发一次「本次托管报告」，
@@ -3160,6 +3286,8 @@ function shanghaiNowParts(nowMs = Date.now()) {
 let lastAutoWarmupCheckAt = 0;
 let autoWarmupInFlight = false;
 async function checkAutoWarmup() {
+  // 官方额度没在用，预热纯属白烧额度。
+  if (isThirdPartyMode()) return;
   if (config.autoWarmupEnabled !== true || autoWarmupInFlight) return;
   autoWarmupInFlight = true;
   try {
@@ -3408,11 +3536,15 @@ async function advanceCaretakerInForeground() {
     return { ok: false, reason: 'desktop-not-back' };
   }
   // 脚本自己还会再等窗口里的输入框/发送按钮就绪，这里给足超时。
+  const canonical = canonicalCodexThreadId(config.lastActiveThreadId) || '';
   const result = await foregroundAdvanceThread({
     config,
-    threadKey: canonicalCodexThreadId(config.lastActiveThreadId) || 'foreground',
+    threadKey: canonical || 'foreground',
     prompt: ADVANCE_PROMPT,
     desktopOpen: true,
+    // 深链唤醒同一个对话：与额度恢复续跑共用 threadKey/wakeThreadId，
+    // 让预约冷却与队列去重都能挡住同一轮巡检里的重复推进。
+    wakeThreadId: canonical,
     onEvent: event => {
       if (event.type === 'error') console.warn('[caretaker front-advance]', event.message);
     },
@@ -3433,6 +3565,8 @@ function advanceFailureText(event) {
 // 15 秒巡检里的额度接力：当前号 5h 见底 + 没有别的窗口在跑 -> 切到有额度的号。
 // 只在没有任务在跑时动手；切号会重启引擎，打断正在跑的对话。
 async function checkCaretakerQuota() {
+  // 第三方模型下官方额度没被消耗，禁止按官方额度自动切号。
+  if (isThirdPartyMode()) return;
   // 2026-12-14：切号同样只在托管时段内做，白天绝不关你的 Codex。
   if (!caretakerActive(config) || config.caretakerQuotaEnabled !== true) return;
   if (loginBusy()) return;
@@ -3501,6 +3635,8 @@ async function checkCaretakerQuota() {
 // 续跑走和「任务完成自动推进」同一条链（撞桌面占用就跳过、保留登记下轮再试），
 // 成功后清登记 + 落盘，绝不重复续跑。
 async function checkQuotaResume() {
+  // 第三方模型下等的是 DeepSeek 余额，不是官方额度恢复。
+  if (isThirdPartyMode()) return;
   if (!caretakerActive(config) || config.caretakerQuotaResumeEnabled === false) return;
   if (loginBusy()) return;
   const pending = config.caretakerQuotaResumePending;
@@ -3993,7 +4129,7 @@ async function processCodexSessionAppend(file) {
       }
       // 记下「桌面对话因额度用尽停住」，不管当时托管开没开。这样用户先撞上限、后点托管时
       // 也能回看最近一个对话登记等恢复续跑（2026-12-24）；用户随后手动发消息会立刻撤销。
-      if (isQuotaExhaustedText(`${message}\n${rawError}`)) {
+      if (!isThirdPartyMode() && isQuotaExhaustedText(`${message}\n${rawError}`)) {
         const remembered = rememberQuotaExhaustedRecent(config.caretakerQuotaExhaustedRecent, {
           threadId, at: Date.now(), title: sessionActivities.get(threadId)?.title || '', cwd: sessionActivities.get(threadId)?.cwd || '',
         });
@@ -4531,6 +4667,9 @@ async function handle(req, res) {
         accounts:accounts.map(account=>({...account,quotaFacts:buildQuotaFacts(account.usage,Date.now())})),
         quotaRefresh:{ running:manualQuotaRefresh.running, startedAt:manualQuotaRefresh.startedAt, finishedAt:manualQuotaRefresh.finishedAt, error:manualQuotaRefresh.error },
         quotaResumePending:quotaResumePendingSummary(config.caretakerQuotaResumePending, config.caretakerQuotaExhaustedRecent),
+        codexMode,
+        deepseek:publicDeepSeekState(),
+        codexRouter:publicCodexRouterState(),
         networkHealth,
         tasks:Object.fromEntries(tasks),
         taskActivity:{ rows: publicTaskActivity(), monitorReady: codexSessionWatcherReady, note: '桌面任务依据最近本地记录显示，不是客户端实时运行保证；历史记录只用于展示，不补发通知。' },
@@ -4577,6 +4716,7 @@ async function handle(req, res) {
     }
     if (req.method==='POST'&&u.pathname==='/api/accounts/refresh'){
       if (data.quick === true) return send(res,200,{ok:true,...startManualQuotaRefresh()});
+      if (isThirdPartyMode()) { await refreshDeepSeekState(true); return send(res,200,{ok:true,accounts,deepseek:publicDeepSeekState()}); }
       await refreshAccounts({forceNative:true,awaitNative:true});return send(res,200,{ok:true,accounts});
     }
     if (req.method==='POST'&&u.pathname==='/api/accounts/import-local'){
@@ -4783,7 +4923,8 @@ async function handle(req, res) {
     }
     if (req.method==='POST'&&u.pathname==='/api/notifications/settings') {
       const changes=validateNotificationSettings(data);
-      config={...config,...changes,notificationTypes:{...(config.notificationTypes||{}),...(changes.notificationTypes||{})}};
+      const sessionPatch=applySessionLimitOnSettingsChange(config, changes, Date.now(), { autoOpened: caretakerAutoOpened });
+      config={...config,...changes,...sessionPatch,notificationTypes:{...(config.notificationTypes||{}),...(changes.notificationTypes||{})}};
       await saveConfig();
       return send(res,200,{ok:true});
     }
@@ -5607,6 +5748,13 @@ async function main() {
   config.accountBackend = 'native';
   await recoverInterruptedDesktopTakeovers();
   accounts = await loadNativeAccountsSnapshot();
+  // 极简 Codex 混合模型路由：127.0.0.1:17842，按 model 名把 DeepSeek 转给 DeepSeek API、其余转给 ChatGPT 官方。
+  // 不开启路由（config 没指向它）时它只是静默待命，不影响官方直连。
+  codexRouterInstance = createCodexRouter({ port: Number(config.codexRouterPort) || CODEX_ROUTER_DEFAULT_PORT });
+  codexRouterInstance.start().then((result) => {
+    if (result.ok) console.log(`[codex-router] 混合模型路由已监听 ${publicCodexRouterState().baseUrl}`);
+    else console.log(`[codex-router] 未启动：${result.error || 'unknown'}`);
+  }).catch(e => console.error('[codex-router]', e.message));
   const server = http.createServer(handle);
   server.on('error', error => {
     if (error.code === 'EADDRINUSE') console.error(`Companion 已经在运行：http://127.0.0.1:${config.port}/`);
@@ -5629,7 +5777,8 @@ async function main() {
     const ts = urls.find(u => u.includes('100.'));
     if (ts) console.log(`  Tailscale detected: ${ts}`);
   });
-  refreshAccounts().catch(e => console.error('[accounts]', e.message));
+  refreshDeepSeekState(true).catch(e => console.error('[deepseek balance]', e.message));
+  if (!isThirdPartyMode()) refreshAccounts().catch(e => console.error('[accounts]', e.message));
   // 启动后检查一次 1455 端口：被 Windows 保留就自动修复（弹一次授权窗口），修一次永久生效。
   setTimeout(() => { repairLoginPort().catch(() => {}); }, 8000).unref?.();
   // Heal a stale startup chain from older releases: if the scheduled task or
@@ -5723,7 +5872,9 @@ async function main() {
       t.stallFingerprint = decision.fingerprint;
       await notify(`Codex 任务长时间没有进展\n任务：${t.id}\n已无事件：${config.stallMinutes} 分钟\n\n${decision.body}\n${dashboardLink(`#task=${t.id}`)}`, { appName: 'Codex 任务', taskId: t.id });
     }
-    if (Date.now() - lastAccountRefreshAt > config.quotaRefreshMinutes * 60000) {
+    // 第三方模型下改看 DeepSeek 余额，不再定时拉官方额度。
+    refreshDeepSeekState().catch(e => console.error('[deepseek balance]', e.message));
+    if (!isThirdPartyMode() && Date.now() - lastAccountRefreshAt > config.quotaRefreshMinutes * 60000) {
       try { await refreshAccounts(); } catch (e) { console.error('[accounts]', e.message); }
     }
     // 重置卡到期自动使用：兑换要十几秒，别阻塞 15 秒巡检；内部有防并发与去重。
@@ -5736,6 +5887,8 @@ async function main() {
     checkAutoWarmup().catch(e => console.error('[auto warmup]', e.message));
     // 采样本次托管额度消耗 + 同步重试次数（纯内存计算，落盘节流）。
     sampleCaretakerQuota();
+    // 手动托管的「本次时长 / 托管到几点」到点退出（先收口，再让状态翻转提醒发出）。
+    runCaretakerSessionLimit();
     // 进入/退出托管飞书提醒（状态翻转才发，静默时段按通知规则走）。
     notifyCaretakerStateChange();
     // 到点自动开/关（勾选后才动；手动开的不会按时段关掉）。

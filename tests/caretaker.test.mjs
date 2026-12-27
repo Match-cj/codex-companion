@@ -210,7 +210,7 @@ test('命名区分：手动开叫托管，到点自动开才叫夜间托管', ()
   const dashboard = fs.readFileSync(new URL('../dashboard.html', import.meta.url), 'utf8');
   const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
   assert.match(widget, /\$script:CaretakerMenu\.Header='托管'/);
-  assert.match(widget, /托管总开关：\$\(if\(\$total\)\{'已开启（立即生效）'\}/);
+  assert.match(widget, /\$totalText=if\(\$total\)\{'结束托管（'\+\(Format-CaretakerRemaining \$endsAt\)/);
   assert.match(widget, /夜间托管/); // 只在「到点自动开」的说明里出现
   assert.match(dashboard, /托管（手动立即） \/ 夜间托管（定时自动）/);
   assert.match(dashboard, /id="caretakerAutoSchedule"[\s\S]{0,160}夜间托管：到点自动开/);

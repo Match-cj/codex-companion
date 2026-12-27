@@ -115,7 +115,9 @@ test('widget caretaker submenu has seven switches wired to the right keys', () =
   assert.match(widget, /Set-CaretakerSwitch 'caretakerQuotaResumeEnabled'/);
   assert.match(widget, /Set-CaretakerSwitch 'caretakerProactiveSwitch'/);
   assert.match(widget, /Set-CaretakerSwitch 'caretakerAutoSchedule'/);
-  assert.match(widget, /Set-CaretakerSwitch 'caretakerWeeklyReserveEnabled'/);
+  assert.match(widget, /Set-CaretakerReserve \$true \$p/);
+  assert.match(widget, /Set-CaretakerReserve \$false 0/);
+  assert.match(widget, /"caretakerWeeklyReserveEnabled":true,"caretakerWeeklyReservePerWorkday"/);
 });
 
 test('widget reads all seven switch states from status config', () => {

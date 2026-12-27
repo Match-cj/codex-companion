@@ -59,6 +59,24 @@ export function markAdvanced(key, now = Date.now()) {
   }
 }
 
+// Claim the cooldown BEFORE queueing a send. Two caretaker triggers (quota
+// switch foreground advance and quota-resume) fire in parallel in the same
+// 15s tick; waiting until the send finishes to markAdvanced let both pass
+// advanceDue and queue two identical prompts in one conversation.
+export function claimAdvance(key, now = Date.now(), cooldownMs = COOLDOWN_MS) {
+  if (!advanceDue(key, now, cooldownMs)) return false;
+  markAdvanced(key, now);
+  return true;
+}
+
+// Release a claimed cooldown only if this claim is still the current one, so a
+// failed/skipped send can be retried on the next tick without opening a window
+// for a stale failure to clear someone else's newer claim.
+export function releaseAdvance(key, claimedAt) {
+  const k = String(key || 'default');
+  if (Number(lastAdvanceAt.get(k) || 0) === Number(claimedAt)) lastAdvanceAt.delete(k);
+}
+
 export function resetAdvanceState() {
   lastAdvanceAt.clear();
 }
@@ -167,20 +185,47 @@ function spawnAdvance({ prompt, targetTitle = '', wakeThreadId = '', waitSeconds
   });
 }
 
+// Same target + same prompt already queued/running: skip instead of sending a
+// second identical message. Different conversations (or different prompts) are
+// unaffected.
+const pendingSends = new Set();
+export function foregroundQueueKey({ prompt = '', wakeThreadId = '', targetTitle = '' } = {}) {
+  return `${String(wakeThreadId || targetTitle || '')}\u0000${String(prompt || '')}`;
+}
+
 // Spawn the foreground advance script, serialized through a global queue so two
 // triggers never fight over the single Codex composer. Resolves with the final
 // 'result' or 'error' event; stdout events are parsed line by line. Times out defensively.
 export function runAdvance(args = {}) {
-  return enqueueForeground(() => spawnAdvance(args));
+  const key = foregroundQueueKey(args);
+  if (pendingSends.has(key)) {
+    return Promise.resolve({ ok: false, skipped: 'duplicate-in-queue', event: { type: 'result', success: false, verified: 'duplicate' } });
+  }
+  pendingSends.add(key);
+  return enqueueForeground(async () => {
+    try { return await spawnAdvance(args); }
+    finally { pendingSends.delete(key); }
+  });
 }
 
 // High-level helper used by server.mjs after a quota switch: decides gating,
 // cooldown, sends in the foreground, and marks the thread on success.
-export async function foregroundAdvanceThread({ config = {}, threadKey = '', prompt = '', desktopOpen = false, targetTitle = '', wakeThreadId = '', onEvent } = {}) {
+export async function foregroundAdvanceThread({ config = {}, threadKey = '', prompt = '', desktopOpen = false, targetTitle = '', wakeThreadId = '', onEvent, run = runAdvance } = {}) {
   const gate = shouldForegroundAdvance({ config, desktopOpen, prompt });
   if (!gate.should) return { ok: false, skipped: gate.reason };
-  if (!advanceDue(threadKey)) return { ok: false, skipped: 'cooldown' };
-  const result = await runAdvance({ prompt, targetTitle, wakeThreadId, onEvent });
-  if (result.ok) markAdvanced(threadKey);
+  const key = String(threadKey || wakeThreadId || 'default');
+  const claimedAt = Date.now();
+  // Claim before queueing: concurrent caretaker paths must not both pass the
+  // cooldown gate while the first send is still in flight.
+  if (!claimAdvance(key, claimedAt)) return { ok: false, skipped: 'cooldown' };
+  let result;
+  try {
+    result = await run({ prompt, targetTitle, wakeThreadId, onEvent });
+  } catch (error) {
+    releaseAdvance(key, claimedAt);
+    throw error;
+  }
+  if (result.ok) markAdvanced(key);
+  else releaseAdvance(key, claimedAt);
   return result;
 }

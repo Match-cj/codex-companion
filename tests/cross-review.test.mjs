@@ -10,10 +10,10 @@ import { readFileSync } from 'node:fs';
 
 const server = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
 
-test('version bumped to 1.0.138', () => {
-  assert.match(server, /const APP_VERSION = '1\.0\.138'/);
+test('version bumped to 1.0.145', () => {
+  assert.match(server, /const APP_VERSION = '1\.0\.145'/);
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '1.0.138');
+  assert.equal(pkg.version, '1.0.145');
 });
 
 test('intent prompt forces independent reading before any result exists', () => {

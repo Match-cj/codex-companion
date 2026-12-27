@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 Add-Type 'using System; using System.Runtime.InteropServices; public static class CompanionMouse { [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key); [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags); [DllImport("user32.dll", EntryPoint="GetWindowLongW")] public static extern int GetWindowLong(IntPtr hwnd, int index); [DllImport("user32.dll", EntryPoint="SetWindowLongW")] public static extern int SetWindowLong(IntPtr hwnd, int index, int value); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }'
-$script:Port=$Port; $script:AppVersion='1.0.138'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:WarmupJob=$null; $script:WarmupPollTimer=$null; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:LastSeenQuotaRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
+$script:Port=$Port; $script:AppVersion='1.0.145'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:WarmupJob=$null; $script:WarmupPollTimer=$null; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:LastSeenQuotaRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
 # 手动退出标记：写进 %APPDATA%\CodexCompanion，启动器和 5 分钟自愈都看它。
 # 用户主动关掉的东西就不该自己回来；只有显式重新启动（-Resume）才清除。
 $script:DataRoot=Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'CodexCompanion'
@@ -247,12 +247,56 @@ function Update-UpdateBadge($status){
  }
  if($null-ne$script:VersionItem){$script:VersionItem.Header="Codex Companion v$script:AppVersion"}
 }
+function Get-DeepSeekView($status){
+ if($null-eq$status-or$null-eq$status.PSObject.Properties['deepseek']){return $null}
+ $ds=$status.deepseek
+ if($null-eq$ds){return $null}
+ $bal=if($null-ne$ds.PSObject.Properties['balance']){$ds.balance}else{$null}
+ $spend=if($null-ne$ds.PSObject.Properties['spend']){$ds.spend}else{$null}
+ $usage=if($null-ne$ds.PSObject.Properties['usage']){$ds.usage}else{$null}
+ $err=if($null-ne$ds.PSObject.Properties['error']-and$ds.error){[string]$ds.error}else{''}
+ $configured=($null-ne$ds.PSObject.Properties['configured'])-and[bool]$ds.configured
+ if($null-eq$bal-and''-eq$err-and(-not$configured)){return $null}
+ $total=$null;$tone='muted'
+ if($null-ne$bal-and$null-ne$bal.PSObject.Properties['totalBalance']){$total=[double]$bal.totalBalance;$tone=[string]$bal.tone}
+ $today=0.0;$currency='CNY'
+ if($null-ne$spend){$today=[double]$spend.spentToday;$currency=[string]$spend.currency}
+ $tokens=0
+ if($null-ne$usage-and$null-ne$usage.PSObject.Properties['total']-and$null-ne$usage.total.PSObject.Properties['total']){$tokens=[long]$usage.total.total}
+ $lastAt=0;$lastTokens=0
+ if($null-ne$usage-and$null-ne$usage.PSObject.Properties['lastTurn']-and$null-ne$usage.lastTurn){
+  if($null-ne$usage.lastTurn.PSObject.Properties['at']){$lastAt=[long]$usage.lastTurn.at}
+  if($null-ne$usage.lastTurn.PSObject.Properties['total']){$lastTokens=[long]$usage.lastTurn.total}
+ }
+ $active=($null-ne$ds.PSObject.Properties['active'])-and[bool]$ds.active
+ return [pscustomobject]@{HasBalance=($null-ne$total);Total=$total;Currency=$currency;Today=$today;Tokens=$tokens;Error=$err;Tone=$tone;Model=[string]$ds.model;Provider=[string]$ds.provider;Label=[string]$ds.label;Active=$active;Configured=$configured;LastAt=$lastAt;LastTokens=$lastTokens}
+}
+function Format-TokenShort([long]$n){if($n-ge 100000000){return ('{0:0.0}亿' -f ($n/100000000))};if($n-ge 10000){return ('{0:0.0}万' -f ($n/10000))};return [string]$n}
+function Format-LastUsed([long]$ms){if($ms-le 0){return ''};return [DateTimeOffset]::FromUnixTimeMilliseconds($ms).ToLocalTime().ToString('MM/dd HH:mm')}
+function Show-DeepSeekRing($dsView){
+ if($dsView.HasBalance){
+  $dsColor=if($dsView.Tone-eq'red'){$Red}elseif($dsView.Tone-eq'yellow'){$Yellow}else{if($dsView.Tone-eq'green'){$Green}else{$Muted}}
+  $Number.Text=('¥{0:0.#}' -f $dsView.Total);$Number.FontSize=15;$Number.Foreground=$dsColor;$Arc.Stroke=$dsColor;$Arc.Data=$null
+  $lastLine=if($dsView.LastAt-gt 0){"`n上次使用 $(Format-LastUsed $dsView.LastAt)（$(Format-TokenShort $dsView.LastTokens) tokens）"}else{''}
+  $Number.ToolTip="DeepSeek 余额 ¥$($dsView.Total.ToString('0.00'))`n今日花费 ¥$($dsView.Today.ToString('0.00'))$lastLine`n近 7 天本机用量 $(Format-TokenShort $dsView.Tokens) tokens`n当前模型：$($dsView.Model)`n官方双号额度托管已暂停"
+ }else{
+  $Number.Text='¥--';$Number.FontSize=15;$Number.Foreground=$Yellow;$Arc.Data=$null
+  $Number.ToolTip=if($dsView.Error){"DeepSeek 余额读取失败：$($dsView.Error)"}else{'DeepSeek 余额暂未取到（点这里重试）'}
+ }
+}
 function Update-Widget{
  $script:Status=Get-Status
  Update-UpdateBadge $script:Status
  $caretakerActive=Update-CaretakerIndicator $script:Status
  $runningCount=@(Get-RunningTasks $script:Status).Count
+ $dsView=Get-DeepSeekView $script:Status
  $tip="Codex Companion`n运行中对话：$runningCount（含自动接管）"
+ if($null-ne$dsView){
+  if($dsView.HasBalance){$tip+="`n💰 DeepSeek 余额 ¥$($dsView.Total.ToString('0.00'))（今日花费 ¥$($dsView.Today.ToString('0.00'))）"}
+  elseif($dsView.Error){$tip+="`n⚠ DeepSeek 余额读取失败：$($dsView.Error)"}
+  else{$tip+="`n⚠ DeepSeek 余额暂未取到"}
+  if($dsView.Active){$tip+="`n当前用 DeepSeek：官方双号额度托管已暂停，切回官方模型后自动恢复"}
+ }
  if($caretakerActive){$tip+="`n🟣 托管生效中（手动立即 / 夜间定时）"}
  $waitCount=0
  if($null-ne$script:Status-and$null-ne$script:Status.quotaResumePending-and$script:Status.quotaResumePending.PSObject.Properties['count']){$waitCount=[int]$script:Status.quotaResumePending.count}
@@ -261,6 +305,8 @@ function Update-Widget{
  $Window.ToolTip=$tip
  # 托管时中间只显示大号「托」，不再覆盖额度数字。
  if($caretakerActive){return}
+ # 当前真的在用 DeepSeek 时圆环才改显示余额；官方模式下只在面板/悬停里展示，圆环仍是官方额度。
+ if($null-ne$dsView-and$dsView.Active){Show-DeepSeekRing $dsView;return}
  $a=$script:Status.accounts|Where-Object{$_.is_active}|Select-Object -First 1
  if(Test-LoginExpired $a){$Number.Text='!';$Number.FontSize=22;$Number.Foreground=$Red;$Arc.Data=$null;return}
  $r=Get-Remaining $a 'primary';if($null-eq$r){$r=Get-Remaining $a 'secondary'}
@@ -448,8 +494,77 @@ function Show-WidgetConfirm([string]$message,[string]$titleText='Codex Companion
    Hide-FromTaskSwitcher $script:WidgetConfirmWindow
   }catch{}
  })
+  $dlg.ShowDialog()|Out-Null
+  return $script:WidgetConfirmResult
+}
+# 右键直接填数字的小输入框（2026-12-26）：用于「本次托管时长 / 到几点」和「保留额度百分比」，不用进完整页面。
+function Show-WidgetInput([string]$message,[string]$defaultValue='',[string]$titleText='Codex Companion',[string]$hint=''){
+ if($SelfTest){return $defaultValue}
+ $dlg=New-Object Windows.Window
+ $dlg.WindowStyle='None';$dlg.ResizeMode='NoResize';$dlg.AllowsTransparency=$true
+ $dlg.Background=$Transparent;$dlg.ShowInTaskbar=$false;$dlg.ShowActivated=$false
+ $dlg.Topmost=$true;$dlg.Width=380;$dlg.SizeToContent='Height';$dlg.WindowStartupLocation='Manual'
+ $border=New-Object Windows.Controls.Border
+ $border.Background=$Disc;$border.BorderBrush=$CaretakerBadgeBg;$border.BorderThickness=1;$border.CornerRadius=12;$border.Padding=16
+ $stack=New-Object Windows.Controls.StackPanel
+ $title=New-Object Windows.Controls.TextBlock
+ $title.Text=$titleText;$title.Foreground=$CaretakerBadgeBg;$title.FontWeight='SemiBold';$title.FontSize=14
+ $body=New-Object Windows.Controls.TextBlock
+ $body.Text=$message;$body.Foreground=$White;$body.FontSize=13;$body.TextWrapping='Wrap';$body.Margin='0,8,0,0'
+ $input=New-Object Windows.Controls.TextBox
+ $input.Text=$defaultValue;$input.Foreground=$White;$input.Background=$CardBrush;$input.FontSize=14
+ $input.Padding='8,6';$input.Margin='0,10,0,0';$input.BorderThickness=0
+ if(-not[string]::IsNullOrWhiteSpace($hint)){
+  $hintText=New-Object Windows.Controls.TextBlock
+  $hintText.Text=$hint;$hintText.Foreground=$Muted;$hintText.FontSize=11;$hintText.TextWrapping='Wrap';$hintText.Margin='0,6,0,0'
+  $stack.Children.Add($hintText)|Out-Null
+ }
+ $row=New-Object Windows.Controls.StackPanel;$row.Orientation='Horizontal';$row.HorizontalAlignment='Right';$row.Margin='0,14,0,0'
+ $btnOk=New-Object Windows.Controls.Button
+ $btnOk.Content='确定';$btnOk.Background=$CaretakerBadgeBg;$btnOk.Foreground=$Disc;$btnOk.FontWeight='SemiBold'
+ $btnOk.Padding='14,6';$btnOk.Margin='0,0,8,0';$btnOk.BorderThickness=0;$btnOk.Cursor='Hand'
+ $btnCancel=New-Object Windows.Controls.Button
+ $btnCancel.Content='取消';$btnCancel.Background=$CardBrush;$btnCancel.Foreground=$White
+ $btnCancel.Padding='14,6';$btnCancel.BorderThickness=0;$btnCancel.Cursor='Hand'
+ $script:WidgetInputResult=$null
+ $script:WidgetInputWindow=$dlg
+ $btnOk.Add_Click({$script:WidgetInputResult=$input.Text;$script:WidgetInputWindow.Close()})
+ $btnCancel.Add_Click({$script:WidgetInputResult=$null;$script:WidgetInputWindow.Close()})
+ $input.Add_KeyDown({param($s,$e)if($e.Key-eq'Enter'){$script:WidgetInputResult=$input.Text;$script:WidgetInputWindow.Close()}elseif($e.Key-eq'Escape'){$script:WidgetInputResult=$null;$script:WidgetInputWindow.Close()}})
+ $row.Children.Add($btnOk)|Out-Null;$row.Children.Add($btnCancel)|Out-Null
+ $stack.Children.Add($title)|Out-Null;$stack.Children.Add($body)|Out-Null;$stack.Children.Add($input)|Out-Null;$stack.Children.Add($row)|Out-Null
+ $border.Child=$stack;$dlg.Content=$border
+ $dlg.Add_Loaded({
+  try{
+   $area=Get-WidgetMonitorWorkArea
+   $script:WidgetInputWindow.Left=[Math]::Max($area.Left,$area.Right-$script:WidgetInputWindow.ActualWidth-16)
+   $script:WidgetInputWindow.Top=[Math]::Max($area.Top,$area.Bottom-$script:WidgetInputWindow.ActualHeight-16)
+   Hide-FromTaskSwitcher $script:WidgetInputWindow
+   $input.Focus()|Out-Null;$input.SelectAll()
+  }catch{}
+ })
  $dlg.ShowDialog()|Out-Null
- return $script:WidgetConfirmResult
+ return $script:WidgetInputResult
+}
+function Format-SessionLimitLabel($cfg){
+ if($null-eq$cfg){return '不限制（全天）'}
+ $min=0;$until=''
+ if($cfg.PSObject.Properties['caretakerSessionLimitMinutes']){$min=[int]$cfg.caretakerSessionLimitMinutes}
+ if($cfg.PSObject.Properties['caretakerSessionUntil']){$until=[string]$cfg.caretakerSessionUntil}
+ if($min-gt 0){
+  if($min%60-eq 0){return "$($min/60) 小时"}
+  return "$min 分钟"
+ }
+ if(-not[string]::IsNullOrWhiteSpace($until)){return "到 $until"}
+ return '不限制（全天）'
+}
+function Format-CaretakerRemaining([long]$endsAt){
+ if($endsAt-le 0){return '全天'}
+ $rem=[int][Math]::Ceiling(($endsAt-[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())/60000.0)
+ if($rem-le 0){return '即将退出'}
+ $h=[int][Math]::Floor($rem/60);$m=$rem%60
+ if($h-gt 0){if($m-gt 0){return "还剩 ${h}小时${m}分"};return "还剩 ${h}小时"}
+ return "还剩 ${m} 分"
 }
 function Update-Companion([switch]$Confirmed){
  if($script:Updating){
@@ -700,6 +815,61 @@ function New-DetailBody($status){
   $updateCard.Add_PreviewMouseLeftButtonDown({param($sender,$eventArgs)$eventArgs.Handled=$true;Update-Companion})
   $stack.Children.Add($updateCard)|Out-Null;$script:UpdateCardsBuilt++
  }
+ $dsCardView=Get-DeepSeekView $status
+ if($null-ne$dsCardView){
+  $dsCard=New-Object Windows.Controls.Border;$dsCard.Background=$CardBrush;$dsCard.CornerRadius=7;$dsCard.Padding='10,7';$dsCard.Margin='0,0,0,7'
+  $dsStack=New-Object Windows.Controls.StackPanel;$dsCard.Child=$dsStack
+  $dsHead=New-Object Windows.Controls.Grid
+  $dsHeadCol1=New-Object Windows.Controls.ColumnDefinition;$dsHeadCol1.Width=[Windows.GridLength]::Auto
+  $dsHeadCol2=New-Object Windows.Controls.ColumnDefinition;$dsHeadCol2.Width=[Windows.GridLength]::Star
+  $dsHead.ColumnDefinitions.Add($dsHeadCol1);$dsHead.ColumnDefinitions.Add($dsHeadCol2)
+  $dsLeft=New-Object Windows.Controls.StackPanel;$dsLeft.Orientation='Horizontal'
+  $dsDotColor=if($dsCardView.Active){$Green}else{$Muted}
+  $dsDot=New-Text '●' 10 $dsDotColor;$dsDot.VerticalAlignment='Center';$dsDot.Margin='0,0,4,0'
+  $dsTitle=New-Text 'DeepSeek' 12 $White -bold;$dsTitle.VerticalAlignment='Center'
+  $dsLeft.Children.Add($dsDot)|Out-Null;$dsLeft.Children.Add($dsTitle)|Out-Null
+  [Windows.Controls.Grid]::SetColumn($dsLeft,0);$dsHead.Children.Add($dsLeft)|Out-Null
+  if($dsCardView.Active){
+   $dsFlag=New-Text '⏸ 官方托管暂停' 10 $Yellow;$dsFlag.HorizontalAlignment='Right';$dsFlag.VerticalAlignment='Center'
+   $dsFlag.ToolTip='当前用 DeepSeek 按量计费：官方双号额度没被消耗，官方额度驱动的自动切号/预热/额度恢复续跑已暂停；切回官方模型后自动恢复。'
+   [Windows.Controls.Grid]::SetColumn($dsFlag,1);$dsHead.Children.Add($dsFlag)|Out-Null
+  }
+  $dsStack.Children.Add($dsHead)|Out-Null
+  if($dsCardView.HasBalance){
+   $dsColor=if($dsCardView.Tone-eq'red'){$Red}elseif($dsCardView.Tone-eq'yellow'){$Yellow}else{if($dsCardView.Tone-eq'green'){$Green}else{$White}}
+   $dsRow=New-Object Windows.Controls.Grid
+   $dsRowCol1=New-Object Windows.Controls.ColumnDefinition;$dsRowCol1.Width=[Windows.GridLength]::Auto
+   $dsRowCol2=New-Object Windows.Controls.ColumnDefinition;$dsRowCol2.Width=[Windows.GridLength]::Star
+   $dsRow.ColumnDefinitions.Add($dsRowCol1);$dsRow.ColumnDefinitions.Add($dsRowCol2)
+   $dsBalance=New-Text ('¥{0:0.00}' -f $dsCardView.Total) 18 $dsColor -bold
+   $dsBalance.VerticalAlignment='Center';[Windows.Controls.Grid]::SetColumn($dsBalance,0);$dsRow.Children.Add($dsBalance)|Out-Null
+   $dsTodayText=if($dsCardView.Today-gt 0){'今日 -¥'+$dsCardView.Today.ToString('0.00')}else{'今日 ¥0.00'}
+   $dsToday=New-Text $dsTodayText 10 $Muted
+   $dsToday.HorizontalAlignment='Right';$dsToday.VerticalAlignment='Center';$dsToday.ToolTip='今天的 DeepSeek 实际花费（按余额变动估算，充值不计入）'
+   [Windows.Controls.Grid]::SetColumn($dsToday,1);$dsRow.Children.Add($dsToday)|Out-Null
+   $dsRow.Margin='0,4,0,0';$dsStack.Children.Add($dsRow)|Out-Null
+   if($dsCardView.LastAt-gt 0){
+    $dsLast=New-Text ('⏱ '+(Format-LastUsed $dsCardView.LastAt)+' · '+(Format-TokenShort $dsCardView.LastTokens)+' tok') 10 $Muted
+   }else{
+    $dsLast=New-Text '⏱ 暂无使用记录' 10 $Muted
+   }
+   $dsLast.Margin='0,3,0,0';$dsLast.ToolTip='上次使用 DeepSeek 的时间 · 那一次消耗的 tokens';$dsStack.Children.Add($dsLast)|Out-Null
+   if($dsCardView.Error){
+    $dsWarn=New-Text '⚠ 余额刷新失败' 10 $Yellow;$dsWarn.Margin='0,3,0,0';$dsWarn.ToolTip="余额刷新失败：$($dsCardView.Error)（显示上次读到的余额）"
+    $dsStack.Children.Add($dsWarn)|Out-Null
+   }
+  }else{
+   $dsErrText=if($dsCardView.Error){'⚠ 余额读取失败'}else{'⚠ 余额暂未取到，稍后自动重试'}
+   $dsErr=New-Text $dsErrText 10 $Yellow;$dsErr.Margin='0,4,0,0'
+   if($dsCardView.Error){$dsErr.ToolTip=[string]$dsCardView.Error}
+   $dsStack.Children.Add($dsErr)|Out-Null
+  }
+  $dsTipNote=if($dsCardView.Active){'DeepSeek 按量计费中：官方双号额度没被消耗，官方额度驱动的自动切号/预热/额度恢复续跑已暂停；切回官方模型后自动恢复。'}else{'当前用官方账号；官方额度用尽时可以切到 DeepSeek API（余额独立、按量计费）。'}
+  if($dsCardView.HasBalance){
+   $dsCard.ToolTip=("DeepSeek 余额 ¥$($dsCardView.Total.ToString('0.00')) · 今日花费 ¥$($dsCardView.Today.ToString('0.00'))`n近 7 天本机用量 $(Format-TokenShort $dsCardView.Tokens) tokens`n$dsTipNote")
+  }else{$dsCard.ToolTip=$dsTipNote}
+  $stack.Children.Add($dsCard)|Out-Null
+ }
  foreach($a in $accounts){
   $card=New-Object Windows.Controls.Border;$card.Background=$CardBrush;$card.CornerRadius=7;$card.Padding='10,7';$card.Margin='0,0,0,7'
   $content=New-Object Windows.Controls.StackPanel;$card.Child=$content
@@ -811,6 +981,17 @@ if($SelfTest){
  # 用真实刷新路径恢复：自检状态里没有 caretakerActive，Update-Widget 必须把数字和字号都还原。
  Update-Widget
  $caretakerCenterRestored=($Number.Text-eq$numberBeforeCaretaker-and$Number.FontSize-eq 22)
+ # 第三方模型（DeepSeek）：圆环显示余额、不画百分比弧、悬停含余额与今日花费；恢复后回到原样。
+ $fakeDeepSeekStatus=[pscustomobject]@{deepseek=[pscustomobject]@{officialCaretakerPaused=$true;provider='deepseek';model='deepseek-flash';balance=[pscustomobject]@{totalBalance=96.59;tone='green'};spend=[pscustomobject]@{spentToday=2.4;currency='CNY'};usage=[pscustomobject]@{total=[pscustomobject]@{total=42715076}};error=''}}
+ $dsViewForTest=Get-DeepSeekView $fakeDeepSeekStatus
+ $deepSeekViewPass=($null-ne$dsViewForTest)-and[bool]$dsViewForTest.HasBalance-and([Math]::Abs([double]$dsViewForTest.Total-96.59)-lt 0.001)
+ $fakeIdleStatus=[pscustomobject]@{deepseek=[pscustomobject]@{active=$false;configured=$true;officialCaretakerPaused=$false;provider='chatgpt-http';model='gpt-6.2-sol';balance=[pscustomobject]@{totalBalance=96.59;tone='green'};spend=[pscustomobject]@{spentToday=2.4;currency='CNY'};usage=[pscustomobject]@{total=[pscustomobject]@{total=42715076};lastTurn=[pscustomobject]@{at=1798250000000;total=1200}};error=''}}
+ $dsIdleView=Get-DeepSeekView $fakeIdleStatus
+ $deepSeekIdleViewPass=($null-ne$dsIdleView)-and(-not[bool]$dsIdleView.Active)-and[bool]$dsIdleView.HasBalance-and($dsIdleView.LastAt-gt 0)
+ Show-DeepSeekRing $dsViewForTest
+ $deepSeekRingShown=((([string]$Number.Text)-like'¥*')-and($null-eq$Arc.Data)-and(([string]$Number.ToolTip)-like'*DeepSeek 余额*'))
+ Update-Widget
+ $deepSeekRingRestored=([string]$Number.Text-eq$numberBeforeCaretaker)
  Show-Detail
  $stackForTest=$script:Detail.Content.Child
  # 模拟一次"刷新完成"：只该替换窗口里的内容，窗口本身不能关闭重开（否则会抢焦点、拆散双击）。
@@ -875,13 +1056,18 @@ if($SelfTest){
  # 可证伪：预热请求必须在后台 runspace 发起，UI 线程不能有同步 210 秒等待（否则窗口卡成「未响应」）。
  $warmupSrc=[string]${function:Warmup-WidgetAccount}
  $completeSrc=[string]${function:Complete-WarmupJob}
- $warmupAsyncPass=($warmupSrc-match'BeginInvoke')-and($warmupSrc-notmatch'Invoke-RestMethod\s+"http://127\.0\.0\.1:\$script:Port/api/accounts/warmup"')-and($completeSrc-match'EndInvoke')-and($completeSrc-match'IsCompleted')
- [pscustomobject]@{ScaledBoundsPass=$scaledBoundsPass;InsideEdgeClickKeepsPanel=$insideClickKeepsPanel;SingleClickKeepsPanel=$singleClickKeepsPanel;DoubleClickInvokesSwitch=$doubleClickInvokesSwitch;WarmupAsyncPass=$warmupAsyncPass;DpiScale=[Windows.PresentationSource]::FromVisual($script:Detail).CompositionTarget.TransformToDevice.M11}|ConvertTo-Json -Compress
-[pscustomobject]@{AccountsFromApi=@($script:Status.accounts).Count;CardsBuilt=@($stackForTest.Children).Count;RefreshKeptWindow=$refreshKeptWindow;RefreshKeptCards=$refreshKeptCards;LoginExpiredCards=$script:LoginExpiredCardsBuilt;SwitchableCards=$script:SwitchableCardsBuilt;SwitchGestureCards=$script:SwitchGestureCardsBuilt;SwitchButtonCards=$script:SwitchButtonCardsBuilt;SwitchButtonInvocations=$script:SwitchButtonInvocations;UpdateBadgeHidden=$badgeHiddenWithoutUpdate;UpdateBadgeShown=$badgeShownWithUpdate;UpdateBadgeClicks=$badgeClickInvocations;CaretakerCenterShown=$caretakerCenterShown;CaretakerCenterRestored=$caretakerCenterRestored;UpdateCards=$script:UpdateCardsBuilt;PanelHeight=[Math]::Round($script:Detail.Height,1);TimeModeToggle=$timeModeTogglePass;AccountOrderIds=$orderedIds;AccountOrderPass=$accountOrderPass;VisibleOrderPass=$visibleOrderPass;VisibleNames=(@($visibleNames)-join'|');WarmupAsyncPass=$warmupAsyncPass;TopmostRestored=$topmostRestored;NoFocusSteal=$noFocusSteal;RuntimeErrors=$Error.Count;Errors=@($Error|ForEach-Object{$_.InvocationInfo.PositionMessage+' :: '+$_.Exception.Message})}|ConvertTo-Json -Compress -Depth 3
+  $warmupAsyncPass=($warmupSrc-match'BeginInvoke')-and($warmupSrc-notmatch'Invoke-RestMethod\s+"http://127\.0\.0\.1:\$script:Port/api/accounts/warmup"')-and($completeSrc-match'EndInvoke')-and($completeSrc-match'IsCompleted')
+  # 本次托管时长 / 保留额度百分比（2026-12-26）：右键直接改并能在菜单上看见剩余时间。
+  $fakeCaretakerCfg=[pscustomobject]@{caretakerSessionLimitMinutes=240;caretakerSessionUntil='';caretakerSessionLimitEndsAt=([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()+200*60000);caretakerWeeklyReserveEnabled=$true;caretakerWeeklyReservePerWorkday=15}
+  $sessionLimitLabelPass=((Format-SessionLimitLabel $fakeCaretakerCfg)-eq'4 小时')-and((Format-SessionLimitLabel ([pscustomobject]@{caretakerSessionLimitMinutes=0;caretakerSessionUntil='23:30'}))-eq'到 23:30')-and((Format-SessionLimitLabel ([pscustomobject]@{caretakerSessionLimitMinutes=0;caretakerSessionUntil=''}))-eq'不限制（全天）')
+  $sessionRemainingLabelPass=((Format-CaretakerRemaining ([long]$fakeCaretakerCfg.caretakerSessionLimitEndsAt))-like'还剩 3小时*')
+  $sessionMenuPass=((Show-WidgetInput 'self-test' '10')-eq'10')
+  [pscustomobject]@{ScaledBoundsPass=$scaledBoundsPass;SessionLimitLabelPass=$sessionLimitLabelPass;SessionRemainingLabelPass=$sessionRemainingLabelPass;SessionMenuPass=$sessionMenuPass;InsideEdgeClickKeepsPanel=$insideClickKeepsPanel;SingleClickKeepsPanel=$singleClickKeepsPanel;DoubleClickInvokesSwitch=$doubleClickInvokesSwitch;WarmupAsyncPass=$warmupAsyncPass;DpiScale=[Windows.PresentationSource]::FromVisual($script:Detail).CompositionTarget.TransformToDevice.M11}|ConvertTo-Json -Compress
+[pscustomobject]@{AccountsFromApi=@($script:Status.accounts).Count;CardsBuilt=@($stackForTest.Children).Count;RefreshKeptWindow=$refreshKeptWindow;RefreshKeptCards=$refreshKeptCards;LoginExpiredCards=$script:LoginExpiredCardsBuilt;SwitchableCards=$script:SwitchableCardsBuilt;SwitchGestureCards=$script:SwitchGestureCardsBuilt;SwitchButtonCards=$script:SwitchButtonCardsBuilt;SwitchButtonInvocations=$script:SwitchButtonInvocations;UpdateBadgeHidden=$badgeHiddenWithoutUpdate;UpdateBadgeShown=$badgeShownWithUpdate;UpdateBadgeClicks=$badgeClickInvocations;CaretakerCenterShown=$caretakerCenterShown;CaretakerCenterRestored=$caretakerCenterRestored;DeepSeekViewPass=$deepSeekViewPass;DeepSeekIdleViewPass=$deepSeekIdleViewPass;DeepSeekRingShown=$deepSeekRingShown;DeepSeekRingRestored=$deepSeekRingRestored;SessionLimitLabelPass=$sessionLimitLabelPass;SessionRemainingLabelPass=$sessionRemainingLabelPass;SessionMenuPass=$sessionMenuPass;UpdateCards=$script:UpdateCardsBuilt;PanelHeight=[Math]::Round($script:Detail.Height,1);TimeModeToggle=$timeModeTogglePass;AccountOrderIds=$orderedIds;AccountOrderPass=$accountOrderPass;VisibleOrderPass=$visibleOrderPass;VisibleNames=(@($visibleNames)-join'|');WarmupAsyncPass=$warmupAsyncPass;TopmostRestored=$topmostRestored;NoFocusSteal=$noFocusSteal;RuntimeErrors=$Error.Count;Errors=@($Error|ForEach-Object{$_.InvocationInfo.PositionMessage+' :: '+$_.Exception.Message})}|ConvertTo-Json -Compress -Depth 3
 Close-Detail
 $Window.Close()
 try{$script:Mutex.ReleaseMutex()}catch{}
-if($Error.Count -gt 0 -or -not$refreshKeptWindow -or -not$refreshKeptCards -or -not$insideClickKeepsPanel -or -not$singleClickKeepsPanel -or -not$doubleClickInvokesSwitch -or -not$timeModeTogglePass -or -not$accountOrderPass -or -not$visibleOrderPass -or -not$warmupAsyncPass -or -not$topmostRestored -or -not$noFocusSteal -or -not$badgeHiddenWithoutUpdate -or -not$badgeShownWithUpdate -or $badgeClickInvocations -ne 1 -or $script:UpdateCardsBuilt -ne 1){throw 'Widget self-test failed'}
+if($Error.Count -gt 0 -or -not$refreshKeptWindow -or -not$refreshKeptCards -or -not$insideClickKeepsPanel -or -not$singleClickKeepsPanel -or -not$doubleClickInvokesSwitch -or -not$timeModeTogglePass -or -not$accountOrderPass -or -not$visibleOrderPass -or -not$warmupAsyncPass -or -not$topmostRestored -or -not$noFocusSteal -or -not$badgeHiddenWithoutUpdate -or -not$badgeShownWithUpdate -or $badgeClickInvocations -ne 1 -or $script:UpdateCardsBuilt -ne 1 -or -not$deepSeekViewPass -or -not$deepSeekIdleViewPass -or -not$deepSeekRingShown -or -not$deepSeekRingRestored){throw 'Widget self-test failed'}
  exit
 }
 $TopmostTimer=New-Object Windows.Threading.DispatcherTimer
@@ -908,7 +1094,7 @@ function Update-RetryMenuItem($cachedStatus=$null){
 }
 $script:RetryItem=New-Object Windows.Controls.MenuItem;$script:RetryItem.IsCheckable=$true;$script:RetryItem.Header='桌面端自动重试';$script:RetryItem.Add_Click({if($script:RetryToggleBusy){return};$script:RetryToggleBusy=$true;$want=[bool]$script:RetryItem.IsChecked;$body=if($want){'{"desktopRetryAutoClick":true}'}else{'{"desktopRetryAutoClick":false}'};try{Invoke-RestMethod "http://127.0.0.1:$script:Port/api/config" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 10|Out-Null;Update-Widget;Show-WidgetNotice "自动重试已$(if($want){'开启'}else{'关闭'})。" 6 '桌面端自动重试' 'green'}catch{Show-WidgetNotice "切换失败：`n$(Get-ApiErrorMessage $_)" 10 'Codex Companion' 'red'}finally{$script:RetryToggleBusy=$false}});if($Menu.Items.Count-ge 2){$Menu.Items.Insert(2,$script:RetryItem)|Out-Null}else{$Menu.Items.Add($script:RetryItem)|Out-Null};Update-RetryMenuItem
 # 通知子菜单（2026-12-21）：8 项高频通知开关 + 全部设置入口；与完整页面读写同一份 notificationTypes，勾哪边都同步。
-# 托管子菜单（2026-12-21）：总开关 + 任务完成自动推进 + 额度用完自动切号 + 额度恢复续跑 + 主动切号省额度 + 夜间托管到点开启 + 保留额度；右键直接切，不用进完整页面。
+# 托管子菜单（2026-12-26 精简）：第一项点一下立即开/关；「托管时间」「保留额度」各自把开关和数值收进一个子菜单。
 $script:CaretakerMenu=$null;$script:CaretakerToggleBusy=$false;$script:CaretakerItems=@{}
 function Update-CaretakerMenuItem($cachedStatus=$null){
  if($null-eq$script:CaretakerMenu){return}
@@ -916,32 +1102,46 @@ function Update-CaretakerMenuItem($cachedStatus=$null){
  try{
   $st=if($null-ne$cachedStatus){$cachedStatus}else{Get-Status}
   $cfg=if($null-ne$st-and$null-ne$st.config){$st.config}else{$null}
-  $total=$false;$advance=$false;$quota=$false;$resume=$false;$proactive=$false;$schedule=$false;$reserve=$false
-  if($null-ne$cfg){
-   if($cfg.PSObject.Properties['caretakerEnabled']){$total=[bool]$cfg.caretakerEnabled}
-   if($cfg.PSObject.Properties['caretakerNightPilotEnabled']){$advance=[bool]$cfg.caretakerNightPilotEnabled}
-   if($cfg.PSObject.Properties['caretakerQuotaEnabled']){$quota=[bool]$cfg.caretakerQuotaEnabled}
-   if($cfg.PSObject.Properties['caretakerQuotaResumeEnabled']){$resume=[bool]$cfg.caretakerQuotaResumeEnabled}
-   if($cfg.PSObject.Properties['caretakerProactiveSwitch']){$proactive=[bool]$cfg.caretakerProactiveSwitch}
-   if($cfg.PSObject.Properties['caretakerAutoSchedule']){$schedule=[bool]$cfg.caretakerAutoSchedule}
-   if($cfg.PSObject.Properties['caretakerWeeklyReserveEnabled']){$reserve=[bool]$cfg.caretakerWeeklyReserveEnabled}
-  }
-  if($null-ne$script:CaretakerItems['total']){$script:CaretakerItems['total'].IsChecked=$total;$script:CaretakerItems['total'].Header="托管总开关：$(if($total){'已开启（立即生效）'}else{'已关闭'})"}
-  if($null-ne$script:CaretakerItems['advance']){$script:CaretakerItems['advance'].IsChecked=$advance;$script:CaretakerItems['advance'].Header="任务完成自动推进：$(if($advance){'已开启'}else{'已关闭'})"}
-  if($null-ne$script:CaretakerItems['quota']){$script:CaretakerItems['quota'].IsChecked=$quota;$script:CaretakerItems['quota'].Header="额度用完自动切号：$(if($quota){'已开启'}else{'已关闭'})"}
-  if($null-ne$script:CaretakerItems['resume']){$script:CaretakerItems['resume'].IsChecked=$resume;$script:CaretakerItems['resume'].Header="额度恢复续跑：$(if($resume){'已开启'}else{'已关闭'})"}
-  $waitCount=0
-  if($null-ne$st-and$null-ne$st.quotaResumePending-and$st.quotaResumePending.PSObject.Properties['count']){$waitCount=[int]$st.quotaResumePending.count}
-  if($null-ne$script:CaretakerItems['resumeWait']){
-   $script:CaretakerItems['resumeWait'].IsEnabled=($waitCount-gt 0)
-   $script:CaretakerItems['resumeWait'].Header=if($waitCount-gt 0){"等待额度恢复：$waitCount 个对话（点此取消）"}else{'等待额度恢复：暂无'}
-  }
-  if($null-ne$script:CaretakerItems['proactive']){$script:CaretakerItems['proactive'].IsChecked=$proactive;$script:CaretakerItems['proactive'].Header="主动切号省额度：$(if($proactive){'已开启'}else{'已关闭'})"}
-  if($null-ne$script:CaretakerItems['schedule']){$script:CaretakerItems['schedule'].IsChecked=$schedule;$script:CaretakerItems['schedule'].Header="夜间托管到点开启：$(if($schedule){'已开启'}else{'已关闭'})"}
-  if($null-ne$script:CaretakerItems['reserve']){$script:CaretakerItems['reserve'].IsChecked=$reserve;$script:CaretakerItems['reserve'].Header="保留额度：$(if($reserve){'已开启'}else{'已关闭'})"}
- }catch{}
- $script:CaretakerToggleBusy=$false
-}
+   $total=$false;$advance=$false;$quota=$false;$resume=$false;$proactive=$false;$schedule=$false;$reserve=$false
+   $endsAt=0;$reservePct=10;$limitLabel='不限制（全天）';$startAt='22:00';$endAt='08:00'
+   if($null-ne$cfg){
+    if($cfg.PSObject.Properties['caretakerEnabled']){$total=[bool]$cfg.caretakerEnabled}
+    if($cfg.PSObject.Properties['caretakerNightPilotEnabled']){$advance=[bool]$cfg.caretakerNightPilotEnabled}
+    if($cfg.PSObject.Properties['caretakerQuotaEnabled']){$quota=[bool]$cfg.caretakerQuotaEnabled}
+    if($cfg.PSObject.Properties['caretakerQuotaResumeEnabled']){$resume=[bool]$cfg.caretakerQuotaResumeEnabled}
+    if($cfg.PSObject.Properties['caretakerProactiveSwitch']){$proactive=[bool]$cfg.caretakerProactiveSwitch}
+    if($cfg.PSObject.Properties['caretakerAutoSchedule']){$schedule=[bool]$cfg.caretakerAutoSchedule}
+    if($cfg.PSObject.Properties['caretakerWeeklyReserveEnabled']){$reserve=[bool]$cfg.caretakerWeeklyReserveEnabled}
+    if($cfg.PSObject.Properties['caretakerWeeklyReservePerWorkday']){$reservePct=[int]$cfg.caretakerWeeklyReservePerWorkday}
+    if($cfg.PSObject.Properties['caretakerSessionLimitEndsAt']){$endsAt=[long]$cfg.caretakerSessionLimitEndsAt}
+    if($cfg.PSObject.Properties['caretakerStart']){$startAt=[string]$cfg.caretakerStart}
+    if($cfg.PSObject.Properties['caretakerEnd']){$endAt=[string]$cfg.caretakerEnd}
+    $limitLabel=Format-SessionLimitLabel $cfg
+   }
+   $totalText=if($total){'结束托管（'+(Format-CaretakerRemaining $endsAt)+'）'}else{'立即开始托管（'+$limitLabel+'）'}
+   $reserveText=if($reserve){"每工作日留 $reservePct%"}else{'不保留'}
+   if($null-ne$script:CaretakerItems['total']){$script:CaretakerItems['total'].Header=$totalText;$script:CaretakerItems['total'].Tag=[bool]$total}
+   if($null-ne$script:CaretakerItems['sessionLimit']){$script:CaretakerItems['sessionLimit'].Header="托管时间：本次 $limitLabel"}
+   if($null-ne$script:CaretakerItems['advance']){$script:CaretakerItems['advance'].IsChecked=$advance;$script:CaretakerItems['advance'].Header="任务完成自动推进：$(if($advance){'已开启'}else{'已关闭'})"}
+   if($null-ne$script:CaretakerItems['quota']){$script:CaretakerItems['quota'].IsChecked=$quota;$script:CaretakerItems['quota'].Header="额度用完自动切号：$(if($quota){'已开启'}else{'已关闭'})"}
+   if($null-ne$script:CaretakerItems['resume']){$script:CaretakerItems['resume'].IsChecked=$resume;$script:CaretakerItems['resume'].Header="额度恢复续跑：$(if($resume){'已开启'}else{'已关闭'})"}
+   $waitCount=0
+   if($null-ne$st-and$null-ne$st.quotaResumePending-and$st.quotaResumePending.PSObject.Properties['count']){$waitCount=[int]$st.quotaResumePending.count}
+   if($null-ne$script:CaretakerItems['resumeWait']){
+    $script:CaretakerItems['resumeWait'].IsEnabled=($waitCount-gt 0)
+    $script:CaretakerItems['resumeWait'].Header=if($waitCount-gt 0){"等待额度恢复：$waitCount 个对话（点此取消）"}else{'等待额度恢复：暂无'}
+   }
+   if($null-ne$script:CaretakerItems['proactive']){$script:CaretakerItems['proactive'].IsChecked=$proactive;$script:CaretakerItems['proactive'].Header="主动切号省额度：$(if($proactive){'已开启'}else{'已关闭'})"}
+   if($null-ne$script:CaretakerItems['schedule']){$script:CaretakerItems['schedule'].IsChecked=$schedule;$script:CaretakerItems['schedule'].Header="每天定时托管：$(if($schedule){'已开启'}else{'已关闭'})"}
+   if($null-ne$script:CaretakerItems['scheduleWindow']){$script:CaretakerItems['scheduleWindow'].Header="每天定时时段：$startAt–$endAt…"}
+   if($null-ne$script:CaretakerItems['reserve']){$script:CaretakerItems['reserve'].Header="保留额度：$reserveText";$script:CaretakerItems['reserve'].Tag=[int]$reservePct}
+   if($null-ne$script:CaretakerItems['reserveOpts']){
+    foreach($o in $script:CaretakerItems['reserveOpts']){$o.IsChecked=(($o.Tag-eq-1-and-not$reserve)-or($o.Tag-gt 0-and$reserve-and[int]$o.Tag-eq$reservePct))}
+   }
+   if($null-ne$script:CaretakerItems['reserveEdit']){$script:CaretakerItems['reserveEdit'].Header="自定义百分比…（当前 $reservePct%）"}
+  }catch{}
+  $script:CaretakerToggleBusy=$false
+ }
 function Set-CaretakerSwitch($key,$want,$notice){
  if($script:CaretakerToggleBusy){return}
  $script:CaretakerToggleBusy=$true
@@ -950,14 +1150,96 @@ function Set-CaretakerSwitch($key,$want,$notice){
  try{Invoke-RestMethod "http://127.0.0.1:$script:Port/api/notifications/settings" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 10|Out-Null;Update-Widget;Show-WidgetNotice "$notice$(if($want){'已开启。'}else{'已关闭。'})" 7 '托管' 'purple'}catch{Show-WidgetNotice "切换失败：`n$(Get-ApiErrorMessage $_)" 10 'Codex Companion' 'red'}finally{$script:CaretakerToggleBusy=$false}
 }
 $script:CaretakerMenu=New-Object Windows.Controls.MenuItem;$script:CaretakerMenu.Header='托管'
-$totalItem=New-Object Windows.Controls.MenuItem;$totalItem.IsCheckable=$true;$totalItem.ToolTip='手动打开＝立即全天生效；想让它按时段自动开/关，勾下面「夜间托管到点开启」，时段在完整页面改。';$totalItem.Add_Click({if($script:CaretakerToggleBusy){return};$want=[bool]$script:CaretakerItems['total'].IsChecked;if($want){$choice=Show-WidgetConfirm '打开后立刻进入托管、全天生效。任务完成是否自动往下推由下面「任务完成自动推进」单独控制；额度用完自动切号。确定开启吗？' '开启托管' '开启托管' 'purple';if(-not$choice){$script:CaretakerItems['total'].IsChecked=$false;return}};Set-CaretakerSwitch 'caretakerEnabled' $want '托管总开关'});$script:CaretakerItems['total']=$totalItem;$script:CaretakerMenu.Items.Add($totalItem)|Out-Null
+# 立即开/关：点一下就生效，时长沿用「托管时间」里记住的设置。
+$totalItem=New-Object Windows.Controls.MenuItem;$totalItem.ToolTip='点一下立即进入托管（按「托管时间」里选的时长跑），再点一下立即退出，不用进完整页面。';$totalItem.Add_Click({if($script:CaretakerToggleBusy){return};$want=-not[bool]$script:CaretakerItems['total'].Tag;Set-CaretakerSwitch 'caretakerEnabled' $want '托管'});$script:CaretakerItems['total']=$totalItem;$script:CaretakerMenu.Items.Add($totalItem)|Out-Null
+# 托管时间（2026-12-26）：本次时长、托管到几点、每天定时托管与时段，全部归到这一组。
+function Set-CaretakerSessionLimit([int]$minutes,[string]$until,[string]$notice){
+ if($script:CaretakerToggleBusy){return}
+ $script:CaretakerToggleBusy=$true
+ $body='{"caretakerSessionLimitMinutes":'+$minutes+',"caretakerSessionUntil":"'+$until+'"}'
+ try{Invoke-RestMethod "http://127.0.0.1:$script:Port/api/notifications/settings" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 10|Out-Null;Update-Widget;Show-WidgetNotice "$notice$(Format-SessionLimitLabel @{caretakerSessionLimitMinutes=$minutes;caretakerSessionUntil=$until})。已在托管中则从现在重新计时。" 7 '托管时间' 'purple'}catch{Show-WidgetNotice "设置失败：`n$(Get-ApiErrorMessage $_)" 10 'Codex Companion' 'red'}finally{$script:CaretakerToggleBusy=$false}
+}
+$sessionLimitMenu=New-Object Windows.Controls.MenuItem;$sessionLimitMenu.Header='托管时间：本次 不限制（全天）';$sessionLimitMenu.ToolTip='本次手动托管跑多久（选一次就记住）；下面还能设每天到点自动托管的时段。'
+$script:CaretakerItems['sessionLimit']=$sessionLimitMenu
+foreach($opt in @(@(0,'不限制（全天）'),@(60,'1 小时'),@(120,'2 小时'),@(240,'4 小时'),@(480,'8 小时'))){
+ $mi=New-Object Windows.Controls.MenuItem;$mi.Header=$opt[1];$mi.Tag=[int]$opt[0]
+ $mi.Add_Click({param($s,$e)Set-CaretakerSessionLimit ([int]$s.Tag) '' '本次托管已设为 '})
+ $sessionLimitMenu.Items.Add($mi)|Out-Null
+}
+$untilItem=New-Object Windows.Controls.MenuItem;$untilItem.Header='托管到几点…'
+$untilItem.Add_Click({
+ if($script:CaretakerToggleBusy){return}
+ $raw=Show-WidgetInput '托管到几点自动退出？（北京时间）' '23:30' '托管到几点' '填 HH:MM，例如 23:30；若该时刻已过，按明天的这个时间算。'
+ if($null-eq$raw){return}
+ $t=([string]$raw).Trim()
+ if($t -notmatch '^(\d{1,2}):(\d{2})$' -or [int]$Matches[1] -gt 23 -or [int]$Matches[2] -gt 59){Show-WidgetNotice '时间格式不对，请填 HH:MM，例如 23:30。' 8 '托管时间' 'red';return}
+ Set-CaretakerSessionLimit 0 $t '本次托管已设为 '
+})
+$sessionLimitMenu.Items.Add($untilItem)|Out-Null
+$customHoursItem=New-Object Windows.Controls.MenuItem;$customHoursItem.Header='自定义小时数…'
+$customHoursItem.Add_Click({
+ if($script:CaretakerToggleBusy){return}
+ $raw=Show-WidgetInput '本次托管几个小时？' '4' '托管时长' '可填小数，例如 1.5；范围 0.1～24 小时。'
+ if($null-eq$raw){return}
+ $h=0.0
+ if(-not[double]::TryParse(([string]$raw).Trim(),[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$h) -or $h-le 0 -or $h-gt 24){Show-WidgetNotice '请填 0.1～24 之间的小时数，例如 1.5。' 8 '托管时间' 'red';return}
+ $mins=[int][Math]::Round($h*60);if($mins-lt 1){$mins=1}
+ Set-CaretakerSessionLimit $mins '' '本次托管已设为 '
+})
+$sessionLimitMenu.Items.Add($customHoursItem)|Out-Null
+$sessionLimitMenu.Items.Add((New-Object Windows.Controls.Separator))|Out-Null
+$scheduleItem=New-Object Windows.Controls.MenuItem;$scheduleItem.IsCheckable=$true;$scheduleItem.Header='每天定时托管：已关闭';$scheduleItem.ToolTip='勾选后每天到下面设定时段自动进入托管、过了时段自动退出；你手动开的这次不受它关。';$scheduleItem.Add_Click({if($script:CaretakerToggleBusy){return};$want=[bool]$script:CaretakerItems['schedule'].IsChecked;Set-CaretakerSwitch 'caretakerAutoSchedule' $want '每天定时托管'});$script:CaretakerItems['schedule']=$scheduleItem;$sessionLimitMenu.Items.Add($scheduleItem)|Out-Null
+$scheduleWindowItem=New-Object Windows.Controls.MenuItem;$scheduleWindowItem.Header='每天定时时段：22:00–08:00…';$scheduleWindowItem.ToolTip='每天定时托管自动开/关的起止时间（北京时间，支持跨午夜），不用进完整页面。';$scheduleWindowItem.Add_Click({
+ if($script:CaretakerToggleBusy){return}
+ $raw=Show-WidgetInput '每天定时托管的起止时间？（北京时间，用短横线隔开）' '22:00-08:00' '每天定时时段' '例如 22:00-08:00，支持跨午夜；保存后自动生效（需勾选「每天定时托管」）。'
+ if($null-eq$raw){return}
+ $t=([string]$raw).Trim()
+ if($t -notmatch '^(\d{1,2}):(\d{2})\s*[-–]\s*(\d{1,2}):(\d{2})$' -or [int]$Matches[1] -gt 23 -or [int]$Matches[2] -gt 59 -or [int]$Matches[3] -gt 23 -or [int]$Matches[4] -gt 59){Show-WidgetNotice '格式不对，请填 22:00-08:00 这种起止时间。' 8 '托管时间' 'red';return}
+ $a='{0:D2}:{1:D2}' -f [int]$Matches[1],[int]$Matches[2]
+ $b='{0:D2}:{1:D2}' -f [int]$Matches[3],[int]$Matches[4]
+ $script:CaretakerToggleBusy=$true
+ $body='{"caretakerStart":"'+$a+'","caretakerEnd":"'+$b+'"}'
+ try{Invoke-RestMethod "http://127.0.0.1:$script:Port/api/notifications/settings" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 10|Out-Null;Update-Widget;Show-WidgetNotice "每天定时时段已设为 $a–$b。" 7 '托管时间' 'purple'}catch{Show-WidgetNotice "设置失败：`n$(Get-ApiErrorMessage $_)" 10 'Codex Companion' 'red'}finally{$script:CaretakerToggleBusy=$false}
+})
+$script:CaretakerItems['scheduleWindow']=$scheduleWindowItem;$sessionLimitMenu.Items.Add($scheduleWindowItem)|Out-Null
+$script:CaretakerMenu.Items.Add($sessionLimitMenu)|Out-Null
 $advanceItem=New-Object Windows.Controls.MenuItem;$advanceItem.IsCheckable=$true;$advanceItem.ToolTip='做完一句自动发下一句往下推。默认关＝做完就停，等你测试完再给命令；额度还有很多、来不及用时打开它。';$advanceItem.Add_Click({if($script:CaretakerToggleBusy){return};$want=[bool]$script:CaretakerItems['advance'].IsChecked;Set-CaretakerSwitch 'caretakerNightPilotEnabled' $want '任务完成自动推进'});$script:CaretakerItems['advance']=$advanceItem;$script:CaretakerMenu.Items.Add($advanceItem)|Out-Null
 $quotaItem=New-Object Windows.Controls.MenuItem;$quotaItem.IsCheckable=$true;$quotaItem.ToolTip='5 小时额度用完时自动切到还有额度的号接着跑。默认开；想让它用完就停、自己手动切号时关掉。';$quotaItem.Add_Click({if($script:CaretakerToggleBusy){return};$want=[bool]$script:CaretakerItems['quota'].IsChecked;Set-CaretakerSwitch 'caretakerQuotaEnabled' $want '额度用完自动切号'});$script:CaretakerItems['quota']=$quotaItem;$script:CaretakerMenu.Items.Add($quotaItem)|Out-Null
 $resumeItem=New-Object Windows.Controls.MenuItem;$resumeItem.IsCheckable=$true;$resumeItem.ToolTip='额度用尽中断的对话，等额度恢复后自动接着跑；默认开。这是接着同一件事跑完，不是开新一轮。';$resumeItem.Add_Click({if($script:CaretakerToggleBusy){return};$want=[bool]$script:CaretakerItems['resume'].IsChecked;Set-CaretakerSwitch 'caretakerQuotaResumeEnabled' $want '额度恢复续跑'});$script:CaretakerItems['resume']=$resumeItem;$script:CaretakerMenu.Items.Add($resumeItem)|Out-Null
 $resumeWaitItem=New-Object Windows.Controls.MenuItem;$resumeWaitItem.IsEnabled=$false;$resumeWaitItem.ToolTip='没额度时点进托管，会自动记下刚才那个因额度用尽停住的对话，等额度恢复后自动继续；手动发消息或退出托管会自动撤销，也可以点这里取消。';$resumeWaitItem.Add_Click({if($script:CaretakerToggleBusy){return};$choice=Show-WidgetConfirm '取消「等额度恢复自动继续」吗？取消后额度恢复也不会自动发话术，需要你在 Codex 里手动继续。' '取消等待恢复' '取消等待' 'purple';if(-not$choice){return};$script:CaretakerToggleBusy=$true;try{Invoke-RestMethod "http://127.0.0.1:$script:Port/api/caretaker/quota-resume/cancel" -Method Post -ContentType 'application/json' -Body '{}' -TimeoutSec 10|Out-Null;Update-Widget;Show-WidgetNotice '已取消等待额度恢复。' 6 '等待恢复' 'purple'}catch{Show-WidgetNotice "取消失败：`n$(Get-ApiErrorMessage $_)" 10 'Codex Companion' 'red'}finally{$script:CaretakerToggleBusy=$false}});$script:CaretakerItems['resumeWait']=$resumeWaitItem;$script:CaretakerMenu.Items.Add($resumeWaitItem)|Out-Null
 $proactiveItem=New-Object Windows.Controls.MenuItem;$proactiveItem.IsCheckable=$true;$proactiveItem.ToolTip='当前号还够用、但另一个号快到重置时间时，提前切过去把快过期的额度用掉，别浪费；默认开。跟「额度用完自动切号」不同：那个是没额度了被迫切，这个是趁额度没过期主动切。';$proactiveItem.Add_Click({if($script:CaretakerToggleBusy){return};$want=[bool]$script:CaretakerItems['proactive'].IsChecked;Set-CaretakerSwitch 'caretakerProactiveSwitch' $want '主动切号省额度'});$script:CaretakerItems['proactive']=$proactiveItem;$script:CaretakerMenu.Items.Add($proactiveItem)|Out-Null
-$scheduleItem=New-Object Windows.Controls.MenuItem;$scheduleItem.IsCheckable=$true;$scheduleItem.ToolTip='勾选后，每天到设定时段自动进入托管、过了时段自动退出，不用手动开；默认关。时段在完整页面改。你手动开的托管它不会替你关。';$scheduleItem.Add_Click({if($script:CaretakerToggleBusy){return};$want=[bool]$script:CaretakerItems['schedule'].IsChecked;Set-CaretakerSwitch 'caretakerAutoSchedule' $want '夜间托管到点开启'});$script:CaretakerItems['schedule']=$scheduleItem;$script:CaretakerMenu.Items.Add($scheduleItem)|Out-Null
-$reserveItem=New-Object Windows.Controls.MenuItem;$reserveItem.IsCheckable=$true;$reserveItem.ToolTip='切号时给目标号留多少周额度。默认关＝当前号见底就直接切、不卡周额度；打开＝按完整页面填的百分比留额度给目标号（原来叫"给同事留额度"）。留的数字在完整页面改。';$reserveItem.Add_Click({if($script:CaretakerToggleBusy){return};$want=[bool]$script:CaretakerItems['reserve'].IsChecked;Set-CaretakerSwitch 'caretakerWeeklyReserveEnabled' $want '保留额度'});$script:CaretakerItems['reserve']=$reserveItem;$script:CaretakerMenu.Items.Add($reserveItem)|Out-Null
+# 保留额度（2026-12-26）：开关和百分比合成一个单选组，点「不保留」或某个百分比一步到位。
+function Get-CaretakerReservePercent{
+ if($null-ne$script:CaretakerItems['reserve']-and$null-ne$script:CaretakerItems['reserve'].Tag){return [int]$script:CaretakerItems['reserve'].Tag}
+ try{$st=Get-Status;if($null-ne$st-and$null-ne$st.config-and$st.config.PSObject.Properties['caretakerWeeklyReservePerWorkday']){return [int]$st.config.caretakerWeeklyReservePerWorkday}}catch{}
+ return 10
+}
+function Set-CaretakerReserve([bool]$enabled,[int]$percent,[string]$notice){
+ if($script:CaretakerToggleBusy){return}
+ $script:CaretakerToggleBusy=$true
+ $body=if($enabled){'{"caretakerWeeklyReserveEnabled":true,"caretakerWeeklyReservePerWorkday":'+$percent+'}'}else{'{"caretakerWeeklyReserveEnabled":false}'}
+ try{Invoke-RestMethod "http://127.0.0.1:$script:Port/api/notifications/settings" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 10|Out-Null;Update-Widget;Show-WidgetNotice $notice 7 '保留额度' 'purple'}catch{Show-WidgetNotice "设置失败：`n$(Get-ApiErrorMessage $_)" 10 'Codex Companion' 'red'}finally{$script:CaretakerToggleBusy=$false}
+}
+function Invoke-ReservePercentPrompt{
+ if($script:CaretakerToggleBusy){return}
+ $defPct=Get-CaretakerReservePercent
+ $raw=Show-WidgetInput '切号时给目标号保留多少周额度？' "$defPct" '保留额度' '按每个工作日计算，填 0～100 的整数，例如 10 表示每工作日留 10%。填 0 等于不预留。'
+ if($null-eq$raw){return}
+ $p=0
+ if(-not[int]::TryParse(([string]$raw).Trim(),[ref]$p) -or $p-lt 0 -or $p-gt 100){Show-WidgetNotice '请填 0～100 的整数百分比。' 8 '保留额度' 'red';return}
+ if($p-eq 0){Set-CaretakerReserve $false 0 '保留额度已关闭（不保留）。';return}
+ Set-CaretakerReserve $true $p "保留额度已设为每工作日 $p%（已开启）。"
+}
+$reserveMenu=New-Object Windows.Controls.MenuItem;$reserveMenu.Header='保留额度：不保留';$reserveMenu.ToolTip='切号时给目标号留多少周额度。选「不保留」直接关，选百分比即开启并记住，不用进完整页面。'
+$script:CaretakerItems['reserve']=$reserveMenu;$script:CaretakerItems['reserveOpts']=@()
+$noReserveItem=New-Object Windows.Controls.MenuItem;$noReserveItem.IsCheckable=$true;$noReserveItem.Header='不保留额度';$noReserveItem.Tag=-1;$noReserveItem.Add_Click({if($script:CaretakerToggleBusy){return};Set-CaretakerReserve $false 0 '保留额度已关闭（不保留）。'});$script:CaretakerItems['reserveOpts']+=$noReserveItem;$reserveMenu.Items.Add($noReserveItem)|Out-Null
+foreach($pct in @(10,20,30)){
+ $mi=New-Object Windows.Controls.MenuItem;$mi.IsCheckable=$true;$mi.Header="每工作日留 $pct%";$mi.Tag=[int]$pct
+ $mi.Add_Click({param($s,$e)if($script:CaretakerToggleBusy){return};$p=[int]$s.Tag;Set-CaretakerReserve $true $p "保留额度已设为每工作日 $p%（已开启）。"})
+ $script:CaretakerItems['reserveOpts']+=$mi;$reserveMenu.Items.Add($mi)|Out-Null
+}
+$reserveEditItem=New-Object Windows.Controls.MenuItem;$reserveEditItem.Header='自定义百分比…（当前 10%）';$reserveEditItem.ToolTip='填 0～100 的整数百分比；填 0 等于不保留。';$reserveEditItem.Add_Click({Invoke-ReservePercentPrompt});$script:CaretakerItems['reserveEdit']=$reserveEditItem;$reserveMenu.Items.Add($reserveEditItem)|Out-Null
+$script:CaretakerMenu.Items.Add($reserveMenu)|Out-Null
 $script:CaretakerMenu.Add_SubmenuOpened({$script:MenuOpen=$true;Update-CaretakerMenuItem})
 if($Menu.Items.Count-ge 3){$Menu.Items.Insert(3,$script:CaretakerMenu)|Out-Null}else{$Menu.Items.Add($script:CaretakerMenu)|Out-Null}
 Update-CaretakerMenuItem

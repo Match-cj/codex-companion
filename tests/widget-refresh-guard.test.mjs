@@ -53,7 +53,7 @@ test('the webpage also stops repainting account buttons while they are being cli
   assert.match(dashboard, /let lastAccountInteraction=0;const accountsBusy=\(\)=>Date\.now\(\)-lastAccountInteraction<3000/);
   assert.match(dashboard, /document\.addEventListener\('pointerdown',[\s\S]{0,180}closest\('#accounts'\)/);
   assert.match(dashboard, /function render\(status,force\)\{latestStatus=status;/);
-  assert.match(dashboard, /if\(force\|\|!accountsBusy\(\)\)\$\('accounts'\)\.innerHTML=/);
+  assert.match(dashboard, /if\(force\|\|!accountsBusy\(\)\)\{[^\n]*?\$\('accounts'\)\.innerHTML=dsCard\+\(\(status\.accounts\|\|\[\]\)\.map\(/);
   assert.match(dashboard, /async function load\(force\)\{[\s\S]{0,140}render\(status,force\)/);
   assert.match(dashboard, /await load\(true\);toast\('额度已同步'\)/);
   assert.doesNotMatch(dashboard, /if\(i%4===0\)await load\(\)/);
@@ -69,5 +69,5 @@ test('the widget self-test really exercises a completed refresh without reopenin
 test('widget, server and package versions stay aligned', () => {
   assert.ok(server.includes(`const APP_VERSION = '${pkg.version}'`));
   assert.match(widget, new RegExp(`\\$script:AppVersion='${pkg.version.replace(/\./g, '\\.')}'`));
-  assert.equal(pkg.version, '1.0.138');
+  assert.equal(pkg.version, '1.0.145');
 });

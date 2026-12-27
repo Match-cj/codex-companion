@@ -1,6 +1,6 @@
 {
   "name": "codex-companion",
-  "version": "1.0.138",
+  "version": "1.0.145",
   "private": true,
   "type": "module",
   "description": "Windows 桌面伴侣：飞书通知与远程回复 Codex 任务、额度浮窗、多账号管理、模型繁忙自动重试",
@@ -23,7 +23,8 @@
     "node": ">=20"
   },
   "dependencies": {
-    "@larksuiteoapi/node-sdk": "1.73.3"
+    "@larksuiteoapi/node-sdk": "1.73.3",
+    "https-proxy-agent": "5.0.1"
   },
   "scripts": {
     "start": "node server.mjs",

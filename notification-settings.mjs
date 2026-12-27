@@ -147,6 +147,16 @@ export function validateNotificationSettings(data) {
     if(!Number.isInteger(data.caretakerWeeklyReservePerWorkday)||data.caretakerWeeklyReservePerWorkday<0||data.caretakerWeeklyReservePerWorkday>100) throw Error('每工作日预留应为 0～100 之间的整数百分比。');
     result.caretakerWeeklyReservePerWorkday=data.caretakerWeeklyReservePerWorkday;
   }
+  // 手动托管「本次时长 / 托管到几点」（2026-12-26）：0=不限；时长 1～1440 分钟；到几点 HH:MM。
+  if(Object.hasOwn(data,'caretakerSessionLimitMinutes')) {
+    if(!Number.isInteger(data.caretakerSessionLimitMinutes)||data.caretakerSessionLimitMinutes<0||data.caretakerSessionLimitMinutes>1440) throw Error('本次托管时长应为 0～1440 分钟。');
+    result.caretakerSessionLimitMinutes=data.caretakerSessionLimitMinutes;
+  }
+  if(Object.hasOwn(data,'caretakerSessionUntil')) {
+    const value=String(data.caretakerSessionUntil||'').trim();
+    if(value&&parseClockMinutes(value,null)===null) throw Error('托管到几点应为 HH:MM（如 23:30）。');
+    result.caretakerSessionUntil=value;
+  }
   if(Object.hasOwn(data,'caretakerPrimaryReserve')) {
     if(!Number.isInteger(data.caretakerPrimaryReserve)||data.caretakerPrimaryReserve<0||data.caretakerPrimaryReserve>100) throw Error('切号保底 5 小时额度应为 0～100 之间的整数百分比。');
     result.caretakerPrimaryReserve=data.caretakerPrimaryReserve;
