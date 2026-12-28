@@ -137,6 +137,7 @@ export function createCodexRouter(options = {}) {
     lastRoute: null,
     stats: { official: 0, deepseek: 0, errors: 0 },
     requests: [],
+    seenModels: new Set(),
   };
   let server = null;
   let proxyCache = { at: 0, value: null };
@@ -172,6 +173,7 @@ export function createCodexRouter(options = {}) {
       for await (const chunk of req) chunks.push(chunk);
       const body = Buffer.concat(chunks);
       const model = readModelFromBody(body);
+      if (model) state.seenModels.add(model);
       const endpoint = getDeepSeekEndpoint() || {};
       const target = resolveRouterTarget({ model, deepseekBaseUrl: endpoint.baseUrl, officialBaseUrl });
 

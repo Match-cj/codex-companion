@@ -1,3 +1,24 @@
+## [1.0.148] - 2026-12-28
+- **消除 Codex「Model metadata for `gpt-6.3-astra` not found. Defaulting to fallback metadata」警告，以后官方上新模型不再弹这类提示**。起因——官方在服务端先上新模型（如 `gpt-6.3-astra`），本机 `models_cache*.json` 与我们的静态合并目录还没跟上，Codex 核心 `step_settings.rs` 找不到元数据就走兜底参数并弹橙色条。
+- 修法：路由转发时记录真实用到的模型名（`state.seenModels`）；15 秒巡检调 `syncCatalogWithSeenModels`，把目录里缺的官方 `gpt-*` 模型按「同后缀优先、版本号最近」的官方模板补齐（如 `gpt-6.3-astra` 沿用 `gpt-6.2-astra` 的元数据）。只写 catalog 文件，不动 `config.toml`、不打断当前 Codex 会话；重开 Codex 后警告消失。
+- 验收：`tests/codex-router-catalog.test.mjs` 新增 4 项（模板选择 / 补齐与幂等 / 路由关闭时不写 / 服务端接线）；全量 571 项通过、浮窗自检零错。本机 catalog 已立即补入 `gpt-6.3-astra`。
+
+## [1.0.147] - 2026-12-28
+- **修复 DeepSeek「今日花费」越看越少（如 9.99 → 9.6）**。起因——用户反馈昨天浮窗的今日扣款过一会往回走。查本机 `deepseek-balance-history.jsonl`（2855 条快照，余额单调下降、0 次回升）复现：12-27 傍晚按旧逻辑回放到 19:33 出现 `10.09 → 9.78 → 9.59`，与用户所见一致；而当天真实扣费是 15.49 元。
+- 根因：DeepSeek 官方只提供「当前余额」、没有账户级用量接口，软件每 60 秒记一次余额快照，把每次「余额变少」的差额累加成今日花费。但读取历史时只回看最近 400 条（约 6.7 小时），早上扣掉的钱随着时间被挤出窗口，剩下的差额总和就变小了——**钱没退回，余额也没涨，只是统计丢了早先的扣款**。另发现历史文件从未按上限截断（`readBalanceHistory` 已 slice(-400)，`appendBalanceSnapshot` 的 `history.length > maxLines` 永远为假），文件无限增长。
+- 修法：①`readBalanceHistory` 放宽读取上限；②新增 `compactBalanceHistory`，写盘后压缩为「所有余额变化点 + 每天首末点 + 最近 12 条」，保留跨天锚点与当天全部扣费、文件不再膨胀；③`computeBalanceSpend` 口径不变（今天 00:00 前的余额作锚点，只累加下降、充值不抵减）。
+- 验收：`tests/deepseek-mode.test.mjs` 新增 1 项可证伪测试（1200 条分钟快照，旧 400 窗口丢失早上扣费、压缩后全天花费完整且逐步单调不减、次日归零）；全量 567 项通过。真实历史回放：2857 行压缩到 191 行，12-27 全天花费 15.49（旧窗口峰值 10.49、回退 14 次到 8.74；新逻辑 0 次回退）。
+
+## [1.0.146] - 2026-12-27
+- **修复「Codex 明明还在运行，飞书却连推『这一批做完了』」**。起因——用户截图：右侧 Codex 正显示「正在执行 30 条命令」，左侧飞书同一段话 13:02 前后连来三条「✅ 这一批做完了」。查实两个根因叠加：①主对话 `01a2ab99` 的 turn 从 12:54:46 开始一直没结束（会话文件 8MB+ 且每秒都在写），但服务 13:02 重启后 `seedSessionActivity` 只回放文件尾部 1MB，12:54 那条 `task_started` 被截在窗外，这个对话状态落成 `unknown`、`publicTaskActivity()` 看不到它，巡检就以为队列空了；②每次 `task_complete`（含别的短对话）都会重新武装收口通知，45 秒后空窗判空又推一次，于是 12:43 / 12:52 / 13:02 连着误报。
+- 修法两层：①新增 `session-turn-state.mjs`，`readLastSessionTurnState` 从文件末尾按块倒扫最近一条 turn 事件（`task_started` / `task_complete` / `turn_aborted`），只做字符串筛选 + 极少量 JSON.parse，8MB 主对话实测 11ms 找回 `recorded_running`；重启 seed 时补回状态。②新增会话写入心跳：`processCodexSessionAppend` 每次真实新增就记 `codexSessionLastWriteAt`，`checkCaretakerQueueIdle` 把「最近 90 秒内还有会话写入」当忙碌（`sessionIdleMs < sessionBusyMs` 不判空、不加空闲计时），就算内存状态哪天又不对，只要 Codex 还在写日志就不会误报「这一批做完了」。
+- 验收：`tests/session-turn-state.test.mjs` 新增 5 项（超大文件找回 running / 完成与中止状态 / 心跳判定 / 决策纯函数 / 源码接线），全量 566 项通过。
+
+- **混合模型路由收进软件：浮窗右键「混合模型路由」+ 网页账号页卡片，不用再去根目录找 bat**。起因——用户已经用上混合模型（官方 GPT + DeepSeek 同选择器），问新电脑怎么办、不想「自己去找脚本」。现在：浮窗右键新增「混合模型路由」子菜单（状态行显示已启用/未启用、本机网关是否运行、DeepSeek Key 配没配；一键启用/恢复官方直连；新电脑第一次启用时直接弹框填 DeepSeek API Key）；网页「账号与额度」页新增「混合模型（官方 + DeepSeek）」卡片（启用/恢复按钮、设置 Key、状态说明）。服务端新增 `/api/codex-router/status | enable | disable | deepseek-key` 四个本机接口；`/api/status` 的 `codexRouter` 增 `setupEnabled` / `deepseekKeyConfigured`。
+- 新电脑流程：装好 Companion → 浮窗右键「混合模型路由 → 启用混合模型」→ 自动弹出填 DeepSeek API Key（sk- 开头，只写进本机 `~/.codex/config.toml` 的 `[model_providers.deepseek]` 段，明文不回显）→ 彻底退出重开 Codex，模型选择器里就有 `deepseek-flash` 等。原来的两个 bat 保留备用。
+- 顺带修了两个隐藏 bug：①重复点启用会把「官方原地址」记成路由地址本身（本机已中招），之后点「恢复官方直连」会还原成 `http://127.0.0.1:17842/v1` 而不是官方地址——现在重复启用沿用原记录、`disable` 遇到被污染的状态自动兜底回官方地址；②`originalBaseUrl` 备份只在真正从官方地址切过去时才写，不再被二次启用覆盖。
+- 验收：`tests/codex-router-ui.test.mjs` 新增 5 项（重复启用后仍能还原 / 污染状态自愈 / Key 写入与替换不回显明文 / 服务端接口与浮窗网页断言）；浮窗 `-SelfTest` 全 true、RuntimeErrors=0、BOM 完好。
+
 ## [1.0.145] - 2026-12-27
 - **修复托管同一对话连发两条「继续推进项目」**。起因——用户截图反馈自动推进话术发了两遍。查本机 `server.stdout.log` 确认 11:25 换号后同一轮 15 秒巡检里两条前台发送路径并发命中同一对话：`[caretaker front-advance] sent in foreground`（切号后推进）与 `[quota resume] continued in foreground after quota recovery`（额度恢复续跑）。
 - 根因：`desktop-advance.mjs` 的 90 秒冷却 `markAdvanced` 只在**发送完成后**才写，而 `checkCaretakerQuota()` 与 `checkQuotaResume()` 在巡检里并行启动、各自独立；两条几乎同时通过 `advanceDue`，再排进全局串行队列依次发出——串行锁只防并发抢输入框，不防重复发送。

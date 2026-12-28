@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 Add-Type 'using System; using System.Runtime.InteropServices; public static class CompanionMouse { [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key); [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags); [DllImport("user32.dll", EntryPoint="GetWindowLongW")] public static extern int GetWindowLong(IntPtr hwnd, int index); [DllImport("user32.dll", EntryPoint="SetWindowLongW")] public static extern int SetWindowLong(IntPtr hwnd, int index, int value); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }'
-$script:Port=$Port; $script:AppVersion='1.0.145'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:WarmupJob=$null; $script:WarmupPollTimer=$null; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:LastSeenQuotaRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
+$script:Port=$Port; $script:AppVersion='1.0.148'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:WarmupJob=$null; $script:WarmupPollTimer=$null; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:LastSeenQuotaRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
 # 手动退出标记：写进 %APPDATA%\CodexCompanion，启动器和 5 分钟自愈都看它。
 # 用户主动关掉的东西就不该自己回来；只有显式重新启动（-Resume）才清除。
 $script:DataRoot=Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'CodexCompanion'
@@ -1302,7 +1302,77 @@ $script:NotifyMenu.Items.Add((New-Object Windows.Controls.Separator))|Out-Null
 $notifyAll=New-Object Windows.Controls.MenuItem;$notifyAll.Header='全部通知设置…（共 19 项，在完整页面）';$notifyAll.ToolTip='打开完整网页，开关全部通知类型、改提醒时间和免打扰时段。';$notifyAll.Add_Click({Start-Process "http://127.0.0.1:$script:Port/"});$script:NotifyMenu.Items.Add($notifyAll)|Out-Null
 $script:NotifyMenu.Add_SubmenuOpened({$script:MenuOpen=$true;Update-NotifyMenuItem})
 if($Menu.Items.Count-ge 4){$Menu.Items.Insert(4,$script:NotifyMenu)|Out-Null}else{$Menu.Items.Add($script:NotifyMenu)|Out-Null}
-$Menu.Add_Opened({$script:MenuOpen=$true;$st=Get-Status;Update-RetryMenuItem $st;Update-CaretakerMenuItem $st;Update-AutoWarmMenuItem $st});$st=Get-Status;Update-RetryMenuItem $st;Update-CaretakerMenuItem $st;Update-AutoWarmMenuItem $st
+$Menu.Add_Opened({$script:MenuOpen=$true;$st=Get-Status;Update-RetryMenuItem $st;Update-CaretakerMenuItem $st;Update-AutoWarmMenuItem $st;Update-RouterMenuItem $st});$st=Get-Status;Update-RetryMenuItem $st;Update-CaretakerMenuItem $st;Update-AutoWarmMenuItem $st;Update-RouterMenuItem $st
+# 混合模型路由（2026-12-27 v1.0.148）：右键里直接启用/恢复，不用去找 bat 脚本；新电脑第一次启用时可在这里填 DeepSeek Key。
+$script:RouterMenu=New-Object Windows.Controls.MenuItem;$script:RouterMenu.Header='混合模型路由：未启用';$script:RouterMenu.ToolTip='同一个 Codex 模型选择器里同时显示官方 GPT 和 DeepSeek，点哪个走哪个。只支持官方订阅 + DeepSeek API。'
+$script:RouterToggleBusy=$false
+function Update-RouterMenuItem($cachedStatus=$null){
+ if($null-eq$script:RouterMenu){return}
+ try{
+  $st=if($null-ne$cachedStatus){$cachedStatus}else{Get-Status}
+  $r=$null;if($null-ne$st-and$st.PSObject.Properties['codexRouter']){$r=$st.codexRouter}
+  $enabled=$false;$hasKey=$false;$running=$false
+  if($null-ne$r){
+   if($r.PSObject.Properties['setupEnabled']){$enabled=[bool]$r.setupEnabled}
+   if($r.PSObject.Properties['deepseekKeyConfigured']){$hasKey=[bool]$r.deepseekKeyConfigured}
+   if($r.PSObject.Properties['running']){$running=[bool]$r.running}
+  }
+  $script:RouterMenu.Header="混合模型路由：$(if($enabled){'已启用'}else{'未启用'})"
+  if($enabled){
+   $script:RouterToggleItem.Header='恢复官方直连（关闭混合模型）'
+   $script:RouterToggleItem.ToolTip='把 Codex 配置还原为官方直连；关掉后请彻底退出并重新打开 Codex。'
+  }else{
+   $script:RouterToggleItem.Header='启用混合模型（官方 + DeepSeek）'
+   $script:RouterToggleItem.ToolTip='在同一个模型选择器里同时显示官方 GPT 和 DeepSeek，点哪个走哪个；不改登录方式。'
+  }
+  $stateText=if($enabled){if($running){'已启用 · 本机网关运行中'}else{'已启用 · 本机网关未运行（重启 Companion 可恢复）'}}else{'当前状态：未启用，官方直连'}
+  $keyText=if($hasKey){'Key 已配置'}else{'Key 未配置'}
+  $script:RouterStatusItem.Header="$stateText · $keyText"
+ }catch{}
+}
+$script:RouterToggleItem=New-Object Windows.Controls.MenuItem;$script:RouterToggleItem.Header='启用混合模型（官方 + DeepSeek）';$script:RouterToggleItem.Add_Click({
+ if($script:RouterToggleBusy){return}
+ $script:RouterToggleBusy=$true
+ try{
+  $st=Get-Status;$r=$null;if($null-ne$st-and$st.PSObject.Properties['codexRouter']){$r=$st.codexRouter}
+  $enabled=$false;$hasKey=$false
+  if($null-ne$r){if($r.PSObject.Properties['setupEnabled']){$enabled=[bool]$r.setupEnabled};if($r.PSObject.Properties['deepseekKeyConfigured']){$hasKey=[bool]$r.deepseekKeyConfigured}}
+  if($enabled){
+   $ok=Show-WidgetConfirm '关闭混合模型并恢复官方直连吗？需要彻底退出并重新打开 Codex 才会生效。' '混合模型路由' '恢复官方直连' 'purple'
+   if(-not$ok){return}
+   $res=Invoke-RestMethod "http://127.0.0.1:$script:Port/api/codex-router/disable" -Method Post -ContentType 'application/json' -Body '{}' -TimeoutSec 20
+   Show-WidgetNotice ([string]$res.message) 9 '混合模型路由' 'green'
+  }else{
+   if(-not$hasKey){
+    $key=Show-WidgetInput 'DeepSeek API Key（sk- 开头）。只写进本机 Codex 配置，不上传。' '' 'DeepSeek API Key' '在 platform.deepseek.com 创建；配一次以后不用再填。'
+    if($null-eq$key){return}
+    $key=([string]$key).Trim();if([string]::IsNullOrWhiteSpace($key)){return}
+    $body=@{apiKey=$key}|ConvertTo-Json -Compress
+    Invoke-RestMethod "http://127.0.0.1:$script:Port/api/codex-router/deepseek-key" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 15|Out-Null
+   }
+   $res=Invoke-RestMethod "http://127.0.0.1:$script:Port/api/codex-router/enable" -Method Post -ContentType 'application/json' -Body '{}' -TimeoutSec 20
+   Show-WidgetNotice ([string]$res.message) 11 '混合模型路由' 'green'
+  }
+  Update-Widget
+ }catch{Show-WidgetNotice "操作失败：`n$(Get-ApiErrorMessage $_)" 11 '混合模型路由' 'red'}finally{$script:RouterToggleBusy=$false;try{Update-RouterMenuItem}catch{}}
+})
+$script:RouterKeyItem=New-Object Windows.Controls.MenuItem;$script:RouterKeyItem.Header='设置 DeepSeek API Key…';$script:RouterKeyItem.ToolTip='填或换 DeepSeek 的 API Key（sk- 开头），只保存在本机 Codex 配置文件。';$script:RouterKeyItem.Add_Click({
+ $key=Show-WidgetInput 'DeepSeek API Key（sk- 开头）。会覆盖原来的 Key，只保存在本机。' '' 'DeepSeek API Key' '在 platform.deepseek.com 的 API keys 页面创建。'
+ if($null-eq$key){return}
+ $key=([string]$key).Trim();if([string]::IsNullOrWhiteSpace($key)){return}
+ try{
+  $body=@{apiKey=$key}|ConvertTo-Json -Compress
+  Invoke-RestMethod "http://127.0.0.1:$script:Port/api/codex-router/deepseek-key" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 15|Out-Null
+  Show-WidgetNotice 'DeepSeek Key 已保存（只显示尾号，不回显）。' 7 '混合模型路由' 'green';Update-Widget
+ }catch{Show-WidgetNotice "保存失败：`n$(Get-ApiErrorMessage $_)" 10 '混合模型路由' 'red'}
+})
+$script:RouterStatusItem=New-Object Windows.Controls.MenuItem;$script:RouterStatusItem.Header='当前状态：未启用，官方直连';$script:RouterStatusItem.IsEnabled=$false
+$script:RouterMenu.Items.Add($script:RouterToggleItem)|Out-Null
+$script:RouterMenu.Items.Add($script:RouterKeyItem)|Out-Null
+$script:RouterMenu.Items.Add((New-Object Windows.Controls.Separator))|Out-Null
+$script:RouterMenu.Items.Add($script:RouterStatusItem)|Out-Null
+$script:RouterMenu.Add_SubmenuOpened({$script:MenuOpen=$true;Update-RouterMenuItem})
+$Menu.Items.Add($script:RouterMenu)|Out-Null
 $StopMenu=New-Object Windows.Controls.MenuItem;$StopMenu.Header='中止运行中的对话';$StopMenu.Add_SubmenuOpened({$StopMenu.Items.Clear();$status=Get-Status;$running=@(Get-RunningTasks $status);if($running.Count-eq 0){$empty=New-Object Windows.Controls.MenuItem;$empty.Header='当前没有后台运行中的对话';$empty.IsEnabled=$false;$StopMenu.Items.Add($empty)|Out-Null}else{foreach($task in $running){$item=New-Object Windows.Controls.MenuItem;$item.Header="中止：$([string]$task.prompt)";$item.Tag=[string]$task.id;$item.Add_Click({param($sender,$eventArgs)try{Invoke-RestMethod "http://127.0.0.1:$script:Port/api/task/$([uri]::EscapeDataString([string]$sender.Tag))/stop" -Method Post -ContentType 'application/json' -Body '{}' -TimeoutSec 15|Out-Null;[Windows.MessageBox]::Show('已请求中止这个对话。','Codex Companion','OK','Information')|Out-Null}catch{[Windows.MessageBox]::Show("中止失败：`n$(Get-ApiErrorMessage $_)",'Codex Companion','OK','Error')|Out-Null}});$StopMenu.Items.Add($item)|Out-Null}}});$Menu.Items.Add($StopMenu)|Out-Null
 $Shutdown=New-Object Windows.Controls.MenuItem;$Shutdown.Header='退出 Companion（后台与浮窗）';$Shutdown.Add_Click({$choice=[Windows.MessageBox]::Show('确定退出 Companion 后台和浮窗吗？正在运行的后台任务可能中断。`n`n退出后不会再被自动拉起；要重新打开，双击桌面上的「Codex 助手」图标即可。','退出 Companion','YesNo','Warning');if($choice-ne[Windows.MessageBoxResult]::Yes){return};Set-ManualStopFlag 'companion-exit';try{Invoke-RestMethod "http://127.0.0.1:$script:Port/api/shutdown" -Method Post -ContentType 'application/json' -Body '{}' -TimeoutSec 5|Out-Null}catch{};$Window.Close()});$Menu.Items.Add($Shutdown)|Out-Null
 $OutsideTimer=New-Object Windows.Threading.DispatcherTimer;$OutsideTimer.Interval=[TimeSpan]::FromMilliseconds(60);$script:MouseWasDown=$false;$OutsideTimer.Add_Tick({$isDown=(([CompanionMouse]::GetAsyncKeyState(1)-band 0x8000)-ne 0);if($isDown-and-not$script:MouseWasDown){Handle-OutsidePointerDown ([System.Windows.Forms.Cursor]::Position)};$script:MouseWasDown=$isDown});$OutsideTimer.Start()

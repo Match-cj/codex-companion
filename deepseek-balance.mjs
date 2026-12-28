@@ -66,10 +66,32 @@ export function readBalanceHistory(filePath) {
       .filter(Boolean)
       .map(line => { try { return JSON.parse(line); } catch { return null; } })
       .filter(item => item && Number.isFinite(Number(item.totalBalance)) && Number(item.observedAt) > 0)
-      .slice(-400);
+      .slice(-20000);
   } catch {
     return [];
   }
+}
+
+// 快照每 60 秒写一条，但绝大多数余额没变化。压缩时保留「所有余额变化点 + 每天首末点 + 最近若干条」，
+// 这样文件不会无限膨胀，且任何一天 00:00 前的余额锚点与当天全部扣费都不会被滚出窗口。
+// 旧版只回看最近 400 条（约 6.7 小时），早上扣掉的钱会被挤出，导致「今日花费」越看越少（12-27 实测 10.09→9.59）。
+export function compactBalanceHistory(history, { minToCompact = 400, recent = 12 } = {}) {
+  if (history.length <= minToCompact) return history;
+  const keep = new Set();
+  const dayFirst = new Map();
+  const dayLast = new Map();
+  for (let i = 0; i < history.length; i++) {
+    const item = history[i];
+    const day = shanghaiDayKey(item.observedAt);
+    if (!dayFirst.has(day)) dayFirst.set(day, i);
+    dayLast.set(day, i);
+    const prev = history[i - 1];
+    if (!prev || Number(prev.totalBalance) !== Number(item.totalBalance)) keep.add(i);
+  }
+  for (const i of dayFirst.values()) keep.add(i);
+  for (const i of dayLast.values()) keep.add(i);
+  for (let i = Math.max(0, history.length - recent); i < history.length; i++) keep.add(i);
+  return [...keep].sort((a, b) => a - b).map(i => history[i]);
 }
 
 export function appendBalanceSnapshot(filePath, snapshot, { maxLines = 400 } = {}) {
@@ -83,11 +105,12 @@ export function appendBalanceSnapshot(filePath, snapshot, { maxLines = 400 } = {
       toppedUpBalance: Number(snapshot.toppedUpBalance || 0),
     };
     appendFileSync(filePath, `${JSON.stringify(entry)}\n`, 'utf8');
-    const history = readBalanceHistory(filePath);
-    if (history.length > maxLines) {
-      writeFileSync(filePath, history.slice(-maxLines).map(item => JSON.stringify(item)).join('\n') + '\n', 'utf8');
+    const raw = readBalanceHistory(filePath);
+    const history = compactBalanceHistory(raw, { minToCompact: maxLines });
+    if (history.length !== raw.length) {
+      writeFileSync(filePath, history.map(item => JSON.stringify(item)).join('\n') + '\n', 'utf8');
     }
-    return history.length > maxLines ? history.slice(-maxLines) : [...history, entry];
+    return history;
   } catch {
     return readBalanceHistory(filePath);
   }

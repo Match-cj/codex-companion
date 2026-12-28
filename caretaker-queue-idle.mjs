@@ -22,6 +22,7 @@ export function migrateCaretakerQueueIdle(storedConfig) {
 // activeTaskCount: 当前进行中/排队任务数；pendingResumeCount: 等额度恢复后续跑的任务数
 // sawTask: 本次托管是否见过任务
 // idleMs: 已连续空了多久；graceMs: 空多久才算「没活了」（跨过自动推进间隙）
+// sessionIdleMs: 最近一次会话文件真实写入距今多久（v1.0.148 忙碌心跳）；sessionBusyMs: 多久以内算还在忙
 // notified: 这一轮空闲是否已经通知过
 export function queueIdleNoticeDecision({
   caretakerActive = false,
@@ -31,6 +32,8 @@ export function queueIdleNoticeDecision({
   sawTask = false,
   idleMs = 0,
   graceMs = 45000,
+  sessionIdleMs = Infinity,
+  sessionBusyMs = 90000,
   notified = false,
 } = {}) {
   if (!caretakerActive) return { notify: false, reason: 'not-caretaker' };
@@ -38,6 +41,8 @@ export function queueIdleNoticeDecision({
   if (activeTaskCount > 0) return { notify: false, reason: 'busy', rearm: notified };
   // 等额度恢复续跑的任务算「还没做完」：turn 中断了所以不在进行中列表，但会自己接上。
   if (pendingResumeCount > 0) return { notify: false, reason: 'quota-resume-pending', rearm: notified };
+  // Codex 还在写会话日志（执行命令 / 跑子代理）＝还在忙：看不到任务也不算空（2026-12-27 误报修复）。
+  if (Number(sessionIdleMs) < Number(sessionBusyMs)) return { notify: false, reason: 'session-active', rearm: notified };
   if (!sawTask) return { notify: false, reason: 'no-task-seen' };
   if (Number(idleMs) < Number(graceMs)) return { notify: false, reason: 'idle-grace' };
   if (notified) return { notify: false, reason: 'already-notified' };

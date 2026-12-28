@@ -62,11 +62,13 @@ import { taskEndRefreshDue, TASK_END_REFRESH_GAP_MS } from './task-end-quota-ref
 import { readCodexMode, readDeepSeekEndpoint } from './codex-mode.mjs';
 import { applySessionLimitOnSettingsChange, caretakerSessionDue, describeSessionLimit, formatSessionRemaining } from './caretaker-session.mjs';
 import { createCodexRouter, CODEX_ROUTER_DEFAULT_PORT } from './codex-router.mjs';
+import { enableRouterSetup, disableRouterSetup, readRouterSetupState, setDeepSeekApiKey, readDeepSeekProviderStatus, syncCatalogWithSeenModels } from './codex-router-setup.mjs';
+import { readLastSessionTurnState, latestWriteAgeMs } from './session-turn-state.mjs';
 import { getDeepSeekApiKey, fetchDeepSeekBalance, readBalanceHistory, appendBalanceSnapshot, computeBalanceSpend, balanceTone } from './deepseek-balance.mjs';
 import { summarizeSessionUsage } from './deepseek-usage.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.145';
+const APP_VERSION = '1.0.148';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -449,6 +451,9 @@ function cancelPendingDesktopReview(threadId) {
 const codexSessionAutoTakeoverThreads = new Set();
 const feishuTopicCreationLocks = new Map();
 const sessionActivities = new Map();
+// 会话文件最近一次「真实新增」的时间（2026-12-27 v1.0.148）：Codex 执行命令/子代理时 JSONL 持续增长，
+// 这是「还在忙」的客观心跳；托管判空时最近还在写就不算空，防长会话状态丢失导致误报「这一批做完了」。
+const codexSessionLastWriteAt = new Map();
 // Reactions can be delivered more than once by Feishu (and users may tap OK
 // repeatedly). Keep one continue request in flight per conversation so a
 // single failed turn does not become several competing writers.
@@ -582,6 +587,20 @@ async function seedSessionActivity(file, kind, stat) {
       } catch {}
     }
   } finally { await handle.close(); }
+  // 长会话（超过尾部 1MB 回放窗，例如正在跑几小时的 8MB 主对话）会把更早的 task_started 截掉，
+  // 重启后状态落成 unknown、publicTaskActivity() 看不到它。倒扫最近一条 turn 事件补回真实状态。
+  const seededThreadId = sessionThreadId(file);
+  const seededRow = seededThreadId ? sessionActivities.get(seededThreadId) : null;
+  if (seededThreadId && (!seededRow || !seededRow.status || seededRow.status === 'unknown')) {
+    const lastTurn = await readLastSessionTurnState(file).catch(() => null);
+    if (lastTurn) {
+      const row = seededRow || { id: seededThreadId, source: 'desktop', status: 'unknown', title: '', cwd: '' };
+      row.status = lastTurn.status;
+      if (lastTurn.turnId) row.turnId = lastTurn.turnId;
+      if (lastTurn.at) row.lastObservedAt = Math.max(Number(row.lastObservedAt) || 0, lastTurn.at);
+      sessionActivities.set(seededThreadId, row);
+    }
+  }
 }
 
 const jsonHeaders = { 'content-type': 'application/json; charset=utf-8' };
@@ -2660,9 +2679,21 @@ let deepSeekState = { balance: null, spend: null, usage: null, error: null, refr
 let deepSeekRefreshInFlight = false;
 function deepseekHistoryPath() { return path.join(appDir, DEEPSEEK_HISTORY_FILE); }
 let codexRouterInstance = null;
+// 混合模型路由的配置开关状态（2026-12-27 v1.0.148）：要不要把 Codex 的 base_url 指到本机路由、
+// DeepSeek Key 配没配——给浮窗/网页显示与启用/恢复按钮用。只存布尔，不缓存 Key。
+let codexRouterSetup = { setupEnabled: false, deepseekKeyConfigured: false };
+function refreshCodexRouterSetup() {
+  try {
+    const state = readRouterSetupState();
+    const endpoint = readDeepSeekEndpoint();
+    codexRouterSetup = { setupEnabled: Boolean(state && state.enabled), deepseekKeyConfigured: Boolean(endpoint && endpoint.apiKey) };
+  } catch {
+    codexRouterSetup = { setupEnabled: false, deepseekKeyConfigured: false };
+  }
+}
 function publicCodexRouterState() {
   const st = codexRouterInstance ? codexRouterInstance.state : null;
-  if (!st) return { running: false, port: CODEX_ROUTER_DEFAULT_PORT, baseUrl: `http://127.0.0.1:${CODEX_ROUTER_DEFAULT_PORT}/v1` };
+  if (!st) return { running: false, port: CODEX_ROUTER_DEFAULT_PORT, baseUrl: `http://127.0.0.1:${CODEX_ROUTER_DEFAULT_PORT}/v1`, ...codexRouterSetup };
   return {
     running: Boolean(st.listening),
     port: st.port,
@@ -2670,6 +2701,7 @@ function publicCodexRouterState() {
     lastRoute: st.lastRoute || null,
     stats: st.stats,
     lastError: st.lastError || null,
+    ...codexRouterSetup,
   };
 }
 function isThirdPartyMode() { return Boolean(codexMode && codexMode.mode === 'third_party'); }
@@ -3489,8 +3521,12 @@ function checkCaretakerQueueIdle() {
   if (config.caretakerQueueIdleEnabled === false) return;
   const activeCount = publicTaskActivity().length;
   const pendingResumeCount = Object.keys(config.caretakerQuotaResumePending || {}).length;
-  if (activeCount > 0 || pendingResumeCount > 0) {
-    // 有任务在跑/排队，或有任务等额度恢复续跑：都算「还没做完」，重置空闲起点并重新武装通知。
+  // 2026-12-27 v1.0.148：Codex 执行命令/子代理时会话 JSONL 一直在长；最近还在写就算「还在忙」，
+  // 不靠内存里可能丢掉的 running 状态（长会话跨越尾部 1MB 窗、服务重启后曾经误判为空）。
+  const sessionBusyMs = Number(config.caretakerQueueIdleSessionBusyMs) > 0 ? Number(config.caretakerQueueIdleSessionBusyMs) : 90000;
+  const sessionIdleMs = latestWriteAgeMs(codexSessionLastWriteAt.values());
+  if (activeCount > 0 || pendingResumeCount > 0 || sessionIdleMs < sessionBusyMs) {
+    // 有任务在跑/排队，或有任务等额度恢复续跑，或 Codex 还在写会话日志：都算「还没做完」，重置空闲起点并重新武装通知。
     // 待续跑的 turn 已中断、不在进行中列表，但额度恢复后会自动接上——误报「这一批做完了」是 12-19 用户核对后堵的口子。
     config.caretakerQueueIdleSawTask = true;
     config.caretakerQueueIdleSince = Date.now();
@@ -3505,6 +3541,8 @@ function checkCaretakerQueueIdle() {
     sawTask: config.caretakerQueueIdleSawTask === true,
     idleMs: config.caretakerQueueIdleSince ? Date.now() - config.caretakerQueueIdleSince : 0,
     graceMs: Number(config.caretakerQueueIdleGraceMs) || 45000,
+    sessionIdleMs,
+    sessionBusyMs,
     notified: config.caretakerQueueIdleNotified === true,
   });
   if (!decision.notify) return;
@@ -4030,6 +4068,8 @@ async function processCodexSessionAppend(file) {
       if (offset === stat.size) return;
     }
     if (stat.size === offset) return;
+    // 真的长出新内容了：记一次活跃心跳（子代理文件也算，它们属于同一个还在跑的 turn）。
+    codexSessionLastWriteAt.set(file, Date.now());
     const length = stat.size - offset;
     const handle = await fs.open(file, 'r');
     const buffer = Buffer.alloc(length);
@@ -4918,6 +4958,37 @@ async function handle(req, res) {
       await saveConfig();
       return send(res,200,{ok:true,removed:canceled.removed,quotaResumePending:quotaResumePendingSummary(config.caretakerQuotaResumePending, config.caretakerQuotaExhaustedRecent)});
     }
+    if (req.method==='GET'&&u.pathname==='/api/codex-router/status') {
+      refreshCodexRouterSetup();
+      return send(res,200,{ok:true,router:publicCodexRouterState()});
+    }
+    if (req.method==='POST'&&u.pathname==='/api/codex-router/deepseek-key') {
+      if (!isLoopback(req.socket.remoteAddress)) return send(res,403,{error:'DeepSeek Key 只能在本机保存'});
+      const saved = setDeepSeekApiKey({ apiKey: data.apiKey });
+      if (!saved.ok) return send(res,400,{ok:false,error:saved.error});
+      refreshCodexRouterSetup();
+      return send(res,200,{ok:true,router:publicCodexRouterState(),message:'DeepSeek Key 已保存到本机 Codex 配置（不回显）。'});
+    }
+    if (req.method==='POST'&&u.pathname==='/api/codex-router/enable') {
+      if (!isLoopback(req.socket.remoteAddress)) return send(res,403,{error:'混合模型路由只能在本机切换'});
+      if (data.apiKey && String(data.apiKey).trim()) {
+        const saved = setDeepSeekApiKey({ apiKey: data.apiKey });
+        if (!saved.ok) return send(res,400,{ok:false,error:saved.error});
+      }
+      const provider = readDeepSeekProviderStatus();
+      if (!provider.configured) return send(res,400,{ok:false,needKey:true,error:'还没有配置 DeepSeek API Key，请先填写（sk- 开头）再启用。'});
+      const result = enableRouterSetup({ port: Number(config.codexRouterPort) || CODEX_ROUTER_DEFAULT_PORT });
+      if (!result.ok) return send(res,400,{ok:false,error:result.error||'启用失败'});
+      refreshCodexRouterSetup();
+      return send(res,200,{ok:true,router:publicCodexRouterState(),message:'已启用混合模型（官方 + DeepSeek）。请彻底退出并重新打开 Codex（连托盘一起退），模型选择器里就会出现 DeepSeek。'});
+    }
+    if (req.method==='POST'&&u.pathname==='/api/codex-router/disable') {
+      if (!isLoopback(req.socket.remoteAddress)) return send(res,403,{error:'混合模型路由只能在本机切换'});
+      const result = disableRouterSetup();
+      if (!result.ok) return send(res,400,{ok:false,error:'还原官方配置失败'});
+      refreshCodexRouterSetup();
+      return send(res,200,{ok:true,router:publicCodexRouterState(),message:'已恢复官方直连。请彻底退出并重新打开 Codex。'});
+    }
     if (req.method==='GET'&&u.pathname==='/api/notifications/settings') {
       return send(res,200,{rules:notificationRules.map(rule=>({...rule,enabled:notificationEnabled(config,rule.id)})),resetReminderLeadMinutes:resetReminderLeads(config),stallMinutes:Number(config.stallMinutes)||3,wasteReminderLeadMinutes:Number(config.wasteReminderLeadMinutes)||30,wasteReminderMinPercent:Number(config.wasteReminderMinPercent)||30,resetCreditAutoRedeem:config.resetCreditAutoRedeem===true,resetCreditAutoRedeemLeadMinutes:Number(config.resetCreditAutoRedeemLeadMinutes)||10,quietHoursEnabled:!!config.quietHoursEnabled,quietHoursStart:config.quietHoursStart||'22:00',quietHoursEnd:config.quietHoursEnd||'08:00',quietHoursActive:!!inQuietHours(config),caretakerEnabled:config.caretakerEnabled===true,caretakerActive:caretakerActive(config),caretakerInWindow:inCaretakerWindow(config),caretakerQuotaEnabled:config.caretakerQuotaEnabled!==false,caretakerQuotaResumeEnabled:config.caretakerQuotaResumeEnabled!==false,caretakerProactiveSwitch:config.caretakerProactiveSwitch!==false,caretakerNightPilotEnabled:config.caretakerNightPilotEnabled!==false,caretakerAutoSchedule:config.caretakerAutoSchedule===true,caretakerWindowEnabled:config.caretakerWindowEnabled!==false,caretakerStart:config.caretakerStart||'22:00',caretakerEnd:config.caretakerEnd||'08:00',caretakerWeeklyReserveEnabled:config.caretakerWeeklyReserveEnabled===true,caretakerWeeklyReservePerWorkday:Number(config.caretakerWeeklyReservePerWorkday??10),caretakerPrimaryReserve:Number(config.caretakerPrimaryReserve??30),caretakerMaxIdleRounds:Number(config.caretakerMaxIdleRounds??2),autoWarmupEnabled:config.autoWarmupEnabled===true,autoWarmupIntervalMinutes:Number(config.autoWarmupIntervalMinutes)||30,caretakerDecisions:Array.isArray(config.caretakerDecisions)?config.caretakerDecisions.slice(0,30):[],caretakerStats:config.caretakerStats&&typeof config.caretakerStats==='object'?config.caretakerStats:null,caretakerSummary:formatCaretakerSummary(config.caretakerStats, Date.now(), desktopRetryState()),desktopRetry:desktopRetryState()});
     }
@@ -5750,6 +5821,7 @@ async function main() {
   accounts = await loadNativeAccountsSnapshot();
   // 极简 Codex 混合模型路由：127.0.0.1:17842，按 model 名把 DeepSeek 转给 DeepSeek API、其余转给 ChatGPT 官方。
   // 不开启路由（config 没指向它）时它只是静默待命，不影响官方直连。
+  refreshCodexRouterSetup();
   codexRouterInstance = createCodexRouter({ port: Number(config.codexRouterPort) || CODEX_ROUTER_DEFAULT_PORT });
   codexRouterInstance.start().then((result) => {
     if (result.ok) console.log(`[codex-router] 混合模型路由已监听 ${publicCodexRouterState().baseUrl}`);
@@ -5871,6 +5943,13 @@ async function main() {
       t.stallNotifiedAt = Date.now();
       t.stallFingerprint = decision.fingerprint;
       await notify(`Codex 任务长时间没有进展\n任务：${t.id}\n已无事件：${config.stallMinutes} 分钟\n\n${decision.body}\n${dashboardLink(`#task=${t.id}`)}`, { appName: 'Codex 任务', taskId: t.id });
+    }
+    // 把路由实际见到的官方新模型补进静态目录，避免 Codex 报 "Model metadata ... not found" 走兜底元数据。
+    if (codexRouterInstance?.state?.seenModels?.size) {
+      try {
+        const synced = syncCatalogWithSeenModels({ seenModels: codexRouterInstance.state.seenModels });
+        if (synced.added?.length) console.log('[codex router] catalog synced:', synced.added.map(x => x.slug).join(', '));
+      } catch (e) { console.error('[codex router catalog]', e.message); }
     }
     // 第三方模型下改看 DeepSeek 余额，不再定时拉官方额度。
     refreshDeepSeekState().catch(e => console.error('[deepseek balance]', e.message));

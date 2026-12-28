@@ -6,7 +6,7 @@ import path from 'node:path';
 import { parseCodexConfigToml, classifyCodexMode, readCodexMode, readDeepSeekEndpoint } from '../codex-mode.mjs';
 import {
   DEEPSEEK_BALANCE_URL, getDeepSeekApiKey, balanceEndpoint, fetchDeepSeekBalance,
-  readBalanceHistory, appendBalanceSnapshot, computeBalanceSpend, balanceTone, shanghaiDayKey,
+  readBalanceHistory, appendBalanceSnapshot, compactBalanceHistory, computeBalanceSpend, balanceTone, shanghaiDayKey,
 } from '../deepseek-balance.mjs';
 import { summarizeSessionUsage } from '../deepseek-usage.mjs';
 
@@ -124,6 +124,40 @@ test('balance history: append, read, and real spend from balance deltas', () => 
   const spend3 = computeBalanceSpend(history, toppedUp, day + 9000000);
   assert.equal(spend3.spentSinceLast, 0);
   assert.equal(spend3.spentToday, 5.81);
+});
+
+test('balance history: 400-row sliding window must not erase earlier same-day spend', () => {
+  const dir = tmpDir();
+  const file = path.join(dir, 'history.jsonl');
+  const dayStart = Date.parse('2026-12-26T16:00:00Z'); // 北京时间 12-27 00:00
+  const snap = (observedAt, totalBalance) => ({ observedAt, currency: 'CNY', totalBalance, grantedBalance: 0, toppedUpBalance: totalBalance });
+  const full = [];
+  let balance = 100;
+  for (let m = 0; m < 1200; m++) {
+    if ((m > 10 && m <= 110) || (m > 950 && m <= 1037)) balance = Math.round((balance - 0.05) * 100) / 100;
+    full.push(snap(dayStart + m * 60000, balance));
+  }
+  const last = full[full.length - 1];
+  const expected = Math.round((100 - last.totalBalance) * 100) / 100;
+  fs.writeFileSync(file, full.map(item => JSON.stringify(item)).join('\n') + '\n', 'utf8');
+  // 旧实现只回看 400 条（约 6.7 小时），早上的 5 元扣款被挤出，今日花费会往回走
+  const oldWindow = computeBalanceSpend(full.slice(-400), last, last.observedAt);
+  assert.ok(oldWindow.spentToday < expected - 4, `old window should lose early spend, got ${oldWindow.spentToday}`);
+  // 压缩写入后保留所有变化点 + 每天首末点，全天花费完整且不再回退
+  const history = appendBalanceSnapshot(file, last);
+  assert.ok(history.length < 400, `compressed history should be small, got ${history.length}`);
+  const spend = computeBalanceSpend(history, last, last.observedAt);
+  assert.equal(spend.spentToday, expected);
+  let prev = -1;
+  for (let i = 1; i < history.length; i++) {
+    const cur = history[i];
+    const value = computeBalanceSpend(history.slice(0, i + 1), cur, cur.observedAt).spentToday;
+    assert.ok(value >= prev, `spentToday regressed at ${cur.observedAt}: ${prev} -> ${value}`);
+    prev = value;
+  }
+  // 次日重新从 0 起算
+  const nextDay = snap(dayStart + 24 * 3600000, balance);
+  assert.equal(computeBalanceSpend([...history, nextDay], nextDay, nextDay.observedAt).spentToday, 0);
 });
 
 test('balanceTone thresholds and shanghai day key', () => {

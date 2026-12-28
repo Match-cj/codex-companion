@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync, existsSync, readdirSync, mkdirSync } from 
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { parseCodexConfigToml } from './codex-mode.mjs';
+import { parseCodexConfigToml, readDeepSeekEndpoint } from './codex-mode.mjs';
 import { CODEX_ROUTER_DEFAULT_PORT, CODEX_ROUTER_OFFICIAL_BASE } from './codex-router.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -184,6 +184,8 @@ export function buildMergedCatalog({ codexHome = path.join(os.homedir(), '.codex
   };
 }
 
+const normBase = (value) => String(value || '').trim().replace(/\/+$/, '').toLowerCase();
+
 export function enableRouterSetup({ codexHome = path.join(os.homedir(), '.codex'), stateDir = defaultStateDir(), port = CODEX_ROUTER_DEFAULT_PORT } = {}) {
   const configPath = path.join(codexHome, 'config.toml');
   const catalogPath = catalogPathFor(stateDir);
@@ -194,21 +196,33 @@ export function enableRouterSetup({ codexHome = path.join(os.homedir(), '.codex'
   const before = readFileSync(configPath, 'utf8');
   const patched = patchConfigForRouter(before, { port, catalogPath });
   if (!patched.ok) return patched;
-  writeFileSync(path.join(stateDir, 'codex-config.before-router.toml'), before, 'utf8');
+  const stateFile = statePathFor(stateDir);
+  let previousState = null;
+  try { previousState = JSON.parse(readFileSync(stateFile, 'utf8')); } catch {}
+  const routerBase = patched.routerBase;
+  const alreadyRouted = normBase(patched.originalBaseUrl) === normBase(routerBase);
+  // 重复点启用（配置已指向本机路由）：别覆盖备份，也别把路由地址当成「官方地址」记下来，
+  // 否则「恢复官方直连」会还原成一个指向本机路由的地址（2026-12-27 实测踩到）。
+  const originalBaseUrl = alreadyRouted
+    ? (previousState && previousState.originalBaseUrl && normBase(previousState.originalBaseUrl) !== normBase(routerBase)
+      ? previousState.originalBaseUrl
+      : CODEX_ROUTER_OFFICIAL_BASE)
+    : patched.originalBaseUrl;
+  if (!alreadyRouted) writeFileSync(path.join(stateDir, 'codex-config.before-router.toml'), before, 'utf8');
   writeFileSync(configPath, patched.text, 'utf8');
   const state = {
     enabled: true,
-    enabledAt: new Date().toISOString(),
+    enabledAt: previousState?.enabled && previousState.enabledAt ? previousState.enabledAt : new Date().toISOString(),
     codexHome,
     port,
     catalogPath,
     providerSection: patched.providerSection,
-    originalBaseUrl: patched.originalBaseUrl,
+    originalBaseUrl,
     routerBase: patched.routerBase,
     officialModels: built.officialCount,
     deepSeekModels: built.deepSeekCount,
   };
-  writeFileSync(statePathFor(stateDir), JSON.stringify(state, null, 2), 'utf8');
+  writeFileSync(stateFile, JSON.stringify(state, null, 2), 'utf8');
   return { ok: true, ...state, officialSource: built.officialSource };
 }
 
@@ -219,17 +233,109 @@ export function disableRouterSetup({ codexHome = path.join(os.homedir(), '.codex
   if (!state || !state.enabled) return { ok: true, alreadyDisabled: true };
   const configPath = path.join(codexHome, 'config.toml');
   const before = readFileSync(configPath, 'utf8');
+  const routerBase = ROUTER_BASE_URL(state.port ?? CODEX_ROUTER_DEFAULT_PORT);
+  // 老版重复启用会把 originalBaseUrl 写成路由自己；这里兜底回官方地址，保证「恢复官方直连」真的能还原。
+  const originalBaseUrl = normBase(state.originalBaseUrl) && normBase(state.originalBaseUrl) !== normBase(routerBase)
+    ? state.originalBaseUrl
+    : CODEX_ROUTER_OFFICIAL_BASE;
   const reverted = revertConfigFromRouter(before, {
     port: state.port, catalogPath: state.catalogPath,
-    originalBaseUrl: state.originalBaseUrl, providerSection: state.providerSection,
+    originalBaseUrl, providerSection: state.providerSection,
   });
   writeFileSync(configPath, reverted.text, 'utf8');
-  writeFileSync(stateFile, JSON.stringify({ ...state, enabled: false, disabledAt: new Date().toISOString() }, null, 2), 'utf8');
+  writeFileSync(stateFile, JSON.stringify({ ...state, enabled: false, originalBaseUrl, disabledAt: new Date().toISOString() }, null, 2), 'utf8');
   return { ok: true, restoredBaseUrl: reverted.restoredBaseUrl, catalogCleared: reverted.catalogCleared };
+}
+
+// DeepSeek API Key：只读/只写本机 ~/.codex/config.toml 的 [model_providers.deepseek] 段，明文永不回显。
+export function readDeepSeekProviderStatus({ codexHome = path.join(os.homedir(), '.codex'), env = process.env } = {}) {
+  const endpoint = readDeepSeekEndpoint({ codexHome, env });
+  const hasKey = Boolean(endpoint && endpoint.apiKey);
+  return { configured: hasKey, hasKey, baseUrl: endpoint?.baseUrl || '' };
+}
+
+export function setDeepSeekApiKey({ codexHome = path.join(os.homedir(), '.codex'), stateDir = defaultStateDir(), apiKey, baseUrl = 'https://api.deepseek.com/' } = {}) {
+  const key = String(apiKey || '').trim();
+  if (!/^sk-[A-Za-z0-9_-]{8,}$/.test(key)) return { ok: false, error: 'DeepSeek API Key 格式不对：应该是 sk- 开头的一串字符。' };
+  const configPath = path.join(codexHome, 'config.toml');
+  const before = readFileSync(configPath, 'utf8');
+  const eol = before.includes('\r\n') ? '\r\n' : '\n';
+  const lines = before.split(/\r?\n/);
+  const section = 'model_providers.deepseek';
+  const range = findSectionRange(lines, section);
+  if (range) {
+    let replaced = false;
+    for (let i = range.start + 1; i < range.end; i++) {
+      const m = lines[i].match(/^(\s*experimental_bearer_token\s*=\s*)(.*)$/);
+      if (m) { lines[i] = `${m[1]}${tomlString(key)}`; replaced = true; break; }
+    }
+    if (!replaced) lines.splice(range.end, 0, `experimental_bearer_token = ${tomlString(key)}`);
+  } else {
+    if (lines.length && lines[lines.length - 1].trim() !== '') lines.push('');
+    lines.push(`[${section}]`, 'supports_standalone_web_search = true', 'name = "deepseek"', `base_url = ${tomlString(baseUrl)}`, 'wire_api = "responses"', `experimental_bearer_token = ${tomlString(key)}`);
+  }
+  try {
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(path.join(stateDir, 'codex-config.before-deepseek-key.toml'), before, 'utf8');
+  } catch {}
+  writeFileSync(configPath, lines.join(eol), 'utf8');
+  return { ok: true, saved: true, keyMask: `sk-***${key.slice(-4)}` };
 }
 
 export function readRouterSetupState({ stateDir = defaultStateDir() } = {}) {
   try { return JSON.parse(readFileSync(statePathFor(stateDir), 'utf8')); } catch { return { enabled: false }; }
+}
+
+// 挑最接近的同系列官方模型当模板：gpt-6.3-astra -> gpt-6.2-astra（同后缀优先、版本号最近）。
+export function pickCatalogTemplate(models, slug) {
+  const official = (models || []).filter(m => m && m.slug && !/^deepseek/i.test(String(m.slug)));
+  if (!official.length) return null;
+  const tail = String(slug || '').split('-').pop();
+  const ver = String(slug || '').match(/(\d+(?:\.\d+)?)/)?.[1] || '';
+  const score = (m) => {
+    let s = 0;
+    if (tail && String(m.slug).endsWith(`-${tail}`)) s += 100;
+    const mv = String(m.slug).match(/(\d+(?:\.\d+)?)/)?.[1] || '';
+    if (mv && ver) {
+      const a = mv.split('.').map(Number), b = ver.split('.').map(Number);
+      const diff = Math.abs((a[0] || 0) - (b[0] || 0)) * 10 + Math.abs((a[1] || 0) - (b[1] || 0));
+      s += Math.max(0, 50 - diff * 5);
+    }
+    return s;
+  };
+  return official.slice().sort((a, b) => score(b) - score(a))[0];
+}
+
+// 官方常在服务端先上新模型（如 gpt-6.3-astra），而本机 models_cache / 静态合并目录还没更新，
+// Codex 的 step_settings.rs 就会报 "Model metadata for `...` not found. Defaulting to fallback metadata"。
+// 路由转发时能看到真实用到的模型名，把目录里缺的官方新模型按同系列模板补齐，重开 Codex 后警告消失。
+// 只写 catalog 文件，不动 config.toml、不打断当前 Codex 会话。
+export function syncCatalogWithSeenModels({ stateDir = defaultStateDir(), seenModels = [] } = {}) {
+  const state = readRouterSetupState({ stateDir });
+  if (!state || !state.enabled) return { ok: false, reason: 'router-disabled', added: [] };
+  const catalogPath = catalogPathFor(stateDir);
+  let catalog;
+  try { catalog = JSON.parse(readFileSync(catalogPath, 'utf8')); } catch { return { ok: false, reason: 'catalog-missing', added: [] }; }
+  if (!Array.isArray(catalog.models)) return { ok: false, reason: 'bad-catalog', added: [] };
+  const existing = new Set(catalog.models.map(m => String(m.slug || '')));
+  const added = [];
+  for (const raw of Array.from(seenModels).sort()) {
+    const slug = String(raw || '').trim();
+    if (!slug || existing.has(slug) || /^deepseek/i.test(slug) || !/^gpt[-\d]/i.test(slug)) continue;
+    const template = pickCatalogTemplate(catalog.models, slug);
+    if (!template) continue;
+    const copy = { ...template, slug, display_name: slug };
+    delete copy.comp_hash;
+    delete copy.fingerprint;
+    catalog.models.push(copy);
+    existing.add(slug);
+    added.push({ slug, template: template.slug });
+  }
+  if (added.length) {
+    catalog.generated_at = new Date().toISOString();
+    writeFileSync(catalogPath, JSON.stringify(catalog, null, 2), 'utf8');
+  }
+  return { ok: true, added, catalogPath, modelCount: catalog.models.length };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
