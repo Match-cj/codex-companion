@@ -219,7 +219,7 @@ test('widget and dashboard always show DeepSeek balance/last usage alongside off
   assert.match(widget, /今日 -¥/);
   assert.doesNotMatch(widget, /DeepSeek API（备用）/);
   assert.doesNotMatch(widget, /\$dsNote=/);
-  assert.match(widget, /官方双号额度托管已暂停/);
+  assert.match(widget, /官方额度刷新与托管照常运行/);
   assert.match(widget, /上次使用/);
   assert.match(widget, /近 7 天本机用量/);
   assert.match(widget, /if\(\$null-ne\$dsView-and\$dsView\.Active\)\{Show-DeepSeekRing/);
@@ -227,6 +227,6 @@ test('widget and dashboard always show DeepSeek balance/last usage alongside off
   assert.match(widget, /DeepSeekIdleViewPass/);
   assert.match(dashboard, /DeepSeek API\$\{ds\.active\?' · 当前使用':'（备用）'\}/);
   assert.match(dashboard, /上次使用 \$\{esc\(dsLastText\)\}/);
-  assert.match(dashboard, /官方额度驱动的切号\/预热\/额度恢复续跑已暂停/);
+  assert.match(dashboard, /官方额度刷新与托管照常运行/);
   assert.doesNotMatch(dashboard, /const dsCard=ds\.officialCaretakerPaused\?/);
 });

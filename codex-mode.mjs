@@ -50,11 +50,14 @@ export function classifyCodexMode(parsed) {
   const requiresOpenAiAuth = String(providerSection.requires_openai_auth || '').trim().toLowerCase() === 'true';
   const apiKeyMode = authMethod === 'apikey' || forcedLogin === 'api';
   const isOfficialProvider = OFFICIAL_PROVIDERS.has(provider.toLowerCase()) && !baseUrl.includes('api.deepseek.com');
-  // 本机极简路由（Companion 内置，base_url=http://127.0.0.1:<port>/v1）：同一个 provider 下按模型名分流，
-  // 所以模式要按当前模型名判：deepseek* 才算第三方（暂停官方额度托管），其余仍算官方订阅。
+  // 本机极简路由（Companion 内置，base_url=http://127.0.0.1:<port>/v1）：同一个 provider 下按请求体
+// 的模型名分流，官方 GPT 与 DeepSeek 随时可能交替使用。Codex 桌面端会把「某次选过的模型」写进
+// config.toml 顶层 model，但每个对话又有自己的模型覆盖——所以顶层 model 不能代表当前对话用什么。
+// 路由模式下官方额度链路必须常开（刷新/托管/切号/预热/额度恢复续跑），不能因为顶层 model 是
+// deepseek-flash 就把整个官方模式停掉；具体哪条通道正在用，由 isDeepSeekCurrentlyActive 看真实请求。
   const routed = /^https?:\/\/(?:127\.0\.0\.1|localhost):\d+(?:\/v1)?\/?$/i.test(baseUrl);
   const mode = routed
-    ? (/^deepseek/i.test(model) ? 'third_party' : 'official')
+    ? 'official'
     : ((!isOfficialProvider || apiKeyMode) ? 'third_party' : 'official');
   return {
     mode,
@@ -65,7 +68,7 @@ export function classifyCodexMode(parsed) {
     envKey,
     requiresOpenAiAuth,
     apiKeyMode,
-    label: mode === 'official' ? 'ChatGPT 官方订阅' : (routed ? '第三方模型（DeepSeek）' : `第三方模型（${provider}）`),
+    label: routed ? '混合模型路由（官方 + DeepSeek）' : (mode === 'official' ? 'ChatGPT 官方订阅' : `第三方模型（${provider}）`),
   };
 }
 
@@ -103,4 +106,18 @@ export function readDeepSeekEndpoint({ codexHome = path.join(os.homedir(), '.cod
     || (envKeyName ? String(env[envKeyName] || '').trim() : '')
     || configKey;
   return { apiKey, baseUrl, envKey: envKeyName };
+}
+
+// 「当前是否真的在用 DeepSeek」只用于切换圆环/卡片高亮，绝不能拿它暂停官方额度链路。
+// 混合路由模式下按网关最近一次真实请求判（10 分钟内走 deepseek 才算）；
+// 非路由的老第三方模式沿用 config.toml 判定，保持既有行为。
+export function isDeepSeekCurrentlyActive({ mode = null, lastRoute = null, setupEnabled = false, now = Date.now(), recentMs = 10 * 60 * 1000 } = {}) {
+  if (mode && mode.routed) {
+    if (!setupEnabled || !lastRoute || lastRoute.kind !== 'deepseek') return false;
+    return now - Number(lastRoute.at || 0) < recentMs;
+  }
+  if (!mode || mode.mode !== 'third_party') return false;
+  const provider = String(mode.provider || '').toLowerCase();
+  const model = String(mode.model || '').toLowerCase();
+  return provider === 'deepseek' || model.startsWith('deepseek');
 }

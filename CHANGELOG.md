@@ -1,3 +1,8 @@
+## [1.0.149] - 2026-12-28
+- **修复「另一个对话明明在用 GPT，浮窗圆环却显示 DeepSeek 余额，且官方额度到点不刷新」**。起因——Codex 桌面端会把「某次选过的模型」写进 `~/.codex/config.toml` 顶层 `model`，而每个对话自己的模型选择是独立覆盖的。用户在一个对话选过 `deepseek-flash` 后，顶层 `model` 就一直是它；之后在另一个对话选 `GPT-6.3 Astra` 并不会改回去。`classifyCodexMode` 在路由模式下按顶层 `model` 判第三方，于是把整个官方链路当成「第三方 DeepSeek 模式」：① 圆环显示 DeepSeek 余额；② 官方 5 小时额度定时刷新、点击刷新、托管、自动切号、预热、额度恢复续跑全部暂停（本机 12:43 后官方额度再没刷新，设计二组 13:13 已重置仍显示 0%）。
+- 修法：① 混合路由模式下不再用顶层 `model` 判模式，统一记 `official`（`label='混合模型路由（官方 + DeepSeek）'`），只有非路由的纯第三方 provider / apiKey 模式才 `third_party`，官方额度链路在混合路由下永远保持运转；② 新增纯函数 `isDeepSeekCurrentlyActive`，圆环/卡片高亮改按本机网关最近一次真实请求的通道判（10 分钟内走过 `deepseek` 才算在用，否则显示官方 5 小时额度），DeepSeek 余额与今日花费仍常驻在详情卡与悬停里；③ 浮窗与网页文案同步去掉「官方托管已暂停」这类不再成立的说法。
+- 验收：`tests/codex-router.test.mjs` 新增/改写可证伪测试（顶层 `model=deepseek-flash` 时路由模式仍为 official；按 `lastRoute.kind` 判圆环、10 分钟过期回官方；非路由老第三方行为不变）；全量 572 项通过、浮窗自检 RuntimeErrors=0、BOM EFBBBF。
+
 ## [1.0.148] - 2026-12-28
 - **消除 Codex「Model metadata for `gpt-6.3-astra` not found. Defaulting to fallback metadata」警告，以后官方上新模型不再弹这类提示**。起因——官方在服务端先上新模型（如 `gpt-6.3-astra`），本机 `models_cache*.json` 与我们的静态合并目录还没跟上，Codex 核心 `step_settings.rs` 找不到元数据就走兜底参数并弹橙色条。
 - 修法：路由转发时记录真实用到的模型名（`state.seenModels`）；15 秒巡检调 `syncCatalogWithSeenModels`，把目录里缺的官方 `gpt-*` 模型按「同后缀优先、版本号最近」的官方模板补齐（如 `gpt-6.3-astra` 沿用 `gpt-6.2-astra` 的元数据）。只写 catalog 文件，不动 `config.toml`、不打断当前 Codex 会话；重开 Codex 后警告消失。

@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 Add-Type 'using System; using System.Runtime.InteropServices; public static class CompanionMouse { [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key); [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags); [DllImport("user32.dll", EntryPoint="GetWindowLongW")] public static extern int GetWindowLong(IntPtr hwnd, int index); [DllImport("user32.dll", EntryPoint="SetWindowLongW")] public static extern int SetWindowLong(IntPtr hwnd, int index, int value); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }'
-$script:Port=$Port; $script:AppVersion='1.0.148'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:WarmupJob=$null; $script:WarmupPollTimer=$null; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:LastSeenQuotaRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
+$script:Port=$Port; $script:AppVersion='1.0.149'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:WarmupJob=$null; $script:WarmupPollTimer=$null; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:LastSeenQuotaRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
 # 手动退出标记：写进 %APPDATA%\CodexCompanion，启动器和 5 分钟自愈都看它。
 # 用户主动关掉的东西就不该自己回来；只有显式重新启动（-Resume）才清除。
 $script:DataRoot=Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'CodexCompanion'
@@ -278,7 +278,7 @@ function Show-DeepSeekRing($dsView){
   $dsColor=if($dsView.Tone-eq'red'){$Red}elseif($dsView.Tone-eq'yellow'){$Yellow}else{if($dsView.Tone-eq'green'){$Green}else{$Muted}}
   $Number.Text=('¥{0:0.#}' -f $dsView.Total);$Number.FontSize=15;$Number.Foreground=$dsColor;$Arc.Stroke=$dsColor;$Arc.Data=$null
   $lastLine=if($dsView.LastAt-gt 0){"`n上次使用 $(Format-LastUsed $dsView.LastAt)（$(Format-TokenShort $dsView.LastTokens) tokens）"}else{''}
-  $Number.ToolTip="DeepSeek 余额 ¥$($dsView.Total.ToString('0.00'))`n今日花费 ¥$($dsView.Today.ToString('0.00'))$lastLine`n近 7 天本机用量 $(Format-TokenShort $dsView.Tokens) tokens`n当前模型：$($dsView.Model)`n官方双号额度托管已暂停"
+  $Number.ToolTip="DeepSeek 余额 ¥$($dsView.Total.ToString('0.00'))`n今日花费 ¥$($dsView.Today.ToString('0.00'))$lastLine`n近 7 天本机用量 $(Format-TokenShort $dsView.Tokens) tokens`n当前模型：$($dsView.Model)`n按量计费，官方额度刷新与托管照常运行"
  }else{
   $Number.Text='¥--';$Number.FontSize=15;$Number.Foreground=$Yellow;$Arc.Data=$null
   $Number.ToolTip=if($dsView.Error){"DeepSeek 余额读取失败：$($dsView.Error)"}else{'DeepSeek 余额暂未取到（点这里重试）'}
@@ -295,7 +295,7 @@ function Update-Widget{
   if($dsView.HasBalance){$tip+="`n💰 DeepSeek 余额 ¥$($dsView.Total.ToString('0.00'))（今日花费 ¥$($dsView.Today.ToString('0.00'))）"}
   elseif($dsView.Error){$tip+="`n⚠ DeepSeek 余额读取失败：$($dsView.Error)"}
   else{$tip+="`n⚠ DeepSeek 余额暂未取到"}
-  if($dsView.Active){$tip+="`n当前用 DeepSeek：官方双号额度托管已暂停，切回官方模型后自动恢复"}
+  if($dsView.Active){$tip+="`n当前用 DeepSeek 按量计费（官方额度刷新与托管照常运行）"}
  }
  if($caretakerActive){$tip+="`n🟣 托管生效中（手动立即 / 夜间定时）"}
  $waitCount=0
@@ -830,8 +830,8 @@ function New-DetailBody($status){
   $dsLeft.Children.Add($dsDot)|Out-Null;$dsLeft.Children.Add($dsTitle)|Out-Null
   [Windows.Controls.Grid]::SetColumn($dsLeft,0);$dsHead.Children.Add($dsLeft)|Out-Null
   if($dsCardView.Active){
-   $dsFlag=New-Text '⏸ 官方托管暂停' 10 $Yellow;$dsFlag.HorizontalAlignment='Right';$dsFlag.VerticalAlignment='Center'
-   $dsFlag.ToolTip='当前用 DeepSeek 按量计费：官方双号额度没被消耗，官方额度驱动的自动切号/预热/额度恢复续跑已暂停；切回官方模型后自动恢复。'
+   $dsFlag=New-Text '● 按量计费' 10 $Green;$dsFlag.HorizontalAlignment='Right';$dsFlag.VerticalAlignment='Center'
+   $dsFlag.ToolTip='当前用 DeepSeek 按量计费：官方双号额度不会被消耗，官方额度刷新与托管照常运行。'
    [Windows.Controls.Grid]::SetColumn($dsFlag,1);$dsHead.Children.Add($dsFlag)|Out-Null
   }
   $dsStack.Children.Add($dsHead)|Out-Null
@@ -1303,7 +1303,7 @@ $notifyAll=New-Object Windows.Controls.MenuItem;$notifyAll.Header='全部通知�
 $script:NotifyMenu.Add_SubmenuOpened({$script:MenuOpen=$true;Update-NotifyMenuItem})
 if($Menu.Items.Count-ge 4){$Menu.Items.Insert(4,$script:NotifyMenu)|Out-Null}else{$Menu.Items.Add($script:NotifyMenu)|Out-Null}
 $Menu.Add_Opened({$script:MenuOpen=$true;$st=Get-Status;Update-RetryMenuItem $st;Update-CaretakerMenuItem $st;Update-AutoWarmMenuItem $st;Update-RouterMenuItem $st});$st=Get-Status;Update-RetryMenuItem $st;Update-CaretakerMenuItem $st;Update-AutoWarmMenuItem $st;Update-RouterMenuItem $st
-# 混合模型路由（2026-12-27 v1.0.148）：右键里直接启用/恢复，不用去找 bat 脚本；新电脑第一次启用时可在这里填 DeepSeek Key。
+# 混合模型路由（2026-12-27 v1.0.149）：右键里直接启用/恢复，不用去找 bat 脚本；新电脑第一次启用时可在这里填 DeepSeek Key。
 $script:RouterMenu=New-Object Windows.Controls.MenuItem;$script:RouterMenu.Header='混合模型路由：未启用';$script:RouterMenu.ToolTip='同一个 Codex 模型选择器里同时显示官方 GPT 和 DeepSeek，点哪个走哪个。只支持官方订阅 + DeepSeek API。'
 $script:RouterToggleBusy=$false
 function Update-RouterMenuItem($cachedStatus=$null){

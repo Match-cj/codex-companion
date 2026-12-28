@@ -59,7 +59,7 @@ import { DEFAULT_FEED as DEFAULT_UPDATE_FEED, MANIFEST_NAME as UPDATE_MANIFEST_N
 import { protectCredential, unprotectCredential } from './credential-crypto.mjs';
 import { encryptPortablePayload, decryptPortableAccountBackup } from './portable-backup.mjs';
 import { taskEndRefreshDue, TASK_END_REFRESH_GAP_MS } from './task-end-quota-refresh.mjs';
-import { readCodexMode, readDeepSeekEndpoint } from './codex-mode.mjs';
+import { readCodexMode, readDeepSeekEndpoint, isDeepSeekCurrentlyActive } from './codex-mode.mjs';
 import { applySessionLimitOnSettingsChange, caretakerSessionDue, describeSessionLimit, formatSessionRemaining } from './caretaker-session.mjs';
 import { createCodexRouter, CODEX_ROUTER_DEFAULT_PORT } from './codex-router.mjs';
 import { enableRouterSetup, disableRouterSetup, readRouterSetupState, setDeepSeekApiKey, readDeepSeekProviderStatus, syncCatalogWithSeenModels } from './codex-router-setup.mjs';
@@ -68,7 +68,7 @@ import { getDeepSeekApiKey, fetchDeepSeekBalance, readBalanceHistory, appendBala
 import { summarizeSessionUsage } from './deepseek-usage.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.148';
+const APP_VERSION = '1.0.149';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -451,7 +451,7 @@ function cancelPendingDesktopReview(threadId) {
 const codexSessionAutoTakeoverThreads = new Set();
 const feishuTopicCreationLocks = new Map();
 const sessionActivities = new Map();
-// 会话文件最近一次「真实新增」的时间（2026-12-27 v1.0.148）：Codex 执行命令/子代理时 JSONL 持续增长，
+// 会话文件最近一次「真实新增」的时间（2026-12-27 v1.0.149）：Codex 执行命令/子代理时 JSONL 持续增长，
 // 这是「还在忙」的客观心跳；托管判空时最近还在写就不算空，防长会话状态丢失导致误报「这一批做完了」。
 const codexSessionLastWriteAt = new Map();
 // Reactions can be delivered more than once by Feishu (and users may tap OK
@@ -2679,7 +2679,7 @@ let deepSeekState = { balance: null, spend: null, usage: null, error: null, refr
 let deepSeekRefreshInFlight = false;
 function deepseekHistoryPath() { return path.join(appDir, DEEPSEEK_HISTORY_FILE); }
 let codexRouterInstance = null;
-// 混合模型路由的配置开关状态（2026-12-27 v1.0.148）：要不要把 Codex 的 base_url 指到本机路由、
+// 混合模型路由的配置开关状态（2026-12-27 v1.0.149）：要不要把 Codex 的 base_url 指到本机路由、
 // DeepSeek Key 配没配——给浮窗/网页显示与启用/恢复按钮用。只存布尔，不缓存 Key。
 let codexRouterSetup = { setupEnabled: false, deepseekKeyConfigured: false };
 function refreshCodexRouterSetup() {
@@ -2706,10 +2706,12 @@ function publicCodexRouterState() {
 }
 function isThirdPartyMode() { return Boolean(codexMode && codexMode.mode === 'third_party'); }
 function isDeepSeekActiveMode(mode = codexMode) {
-  if (!mode || mode.mode !== 'third_party') return false;
-  const provider = String(mode.provider || '').toLowerCase();
-  const model = String(mode.model || '').toLowerCase();
-  return provider === 'deepseek' || model.startsWith('deepseek');
+  return isDeepSeekCurrentlyActive({
+    mode,
+    lastRoute: codexRouterInstance?.state?.lastRoute || null,
+    setupEnabled: codexRouterSetup.setupEnabled,
+    now: Date.now(),
+  });
 }
 function publicDeepSeekState() {
   const mode = codexMode || { mode: 'official', provider: 'openai', model: '', label: 'ChatGPT 官方订阅' };
@@ -3521,7 +3523,7 @@ function checkCaretakerQueueIdle() {
   if (config.caretakerQueueIdleEnabled === false) return;
   const activeCount = publicTaskActivity().length;
   const pendingResumeCount = Object.keys(config.caretakerQuotaResumePending || {}).length;
-  // 2026-12-27 v1.0.148：Codex 执行命令/子代理时会话 JSONL 一直在长；最近还在写就算「还在忙」，
+  // 2026-12-27 v1.0.149：Codex 执行命令/子代理时会话 JSONL 一直在长；最近还在写就算「还在忙」，
   // 不靠内存里可能丢掉的 running 状态（长会话跨越尾部 1MB 窗、服务重启后曾经误判为空）。
   const sessionBusyMs = Number(config.caretakerQueueIdleSessionBusyMs) > 0 ? Number(config.caretakerQueueIdleSessionBusyMs) : 90000;
   const sessionIdleMs = latestWriteAgeMs(codexSessionLastWriteAt.values());

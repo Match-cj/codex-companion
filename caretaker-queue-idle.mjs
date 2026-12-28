@@ -22,7 +22,7 @@ export function migrateCaretakerQueueIdle(storedConfig) {
 // activeTaskCount: 当前进行中/排队任务数；pendingResumeCount: 等额度恢复后续跑的任务数
 // sawTask: 本次托管是否见过任务
 // idleMs: 已连续空了多久；graceMs: 空多久才算「没活了」（跨过自动推进间隙）
-// sessionIdleMs: 最近一次会话文件真实写入距今多久（v1.0.148 忙碌心跳）；sessionBusyMs: 多久以内算还在忙
+// sessionIdleMs: 最近一次会话文件真实写入距今多久（v1.0.149 忙碌心跳）；sessionBusyMs: 多久以内算还在忙
 // notified: 这一轮空闲是否已经通知过
 export function queueIdleNoticeDecision({
   caretakerActive = false,

@@ -1,4 +1,4 @@
-// 2026-12-27 v1.0.148：修「Codex 还在跑、托管却报这一批做完了」的两个根因。
+// 2026-12-27 v1.0.149：修「Codex 还在跑、托管却报这一批做完了」的两个根因。
 // 1) seed 回放只读会话文件尾部 1MB；长会话（如 8MB 的主对话）的 task_started 在文件前部会被截掉，
 //    重启后这个对话的状态变成 unknown，publicTaskActivity() 看不到它 → 巡检以为队列空了。
 //    这里从文件末尾倒着按块找最近一条 turn 事件（task_started / task_complete / turn_aborted），

@@ -13,7 +13,7 @@ import {
   patchConfigForRouter, revertConfigFromRouter, buildMergedCatalog,
   enableRouterSetup, disableRouterSetup, readRouterSetupState,
 } from '../codex-router-setup.mjs';
-import { classifyCodexMode, parseCodexConfigToml } from '../codex-mode.mjs';
+import { classifyCodexMode, parseCodexConfigToml, isDeepSeekCurrentlyActive } from '../codex-mode.mjs';
 
 const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'cc-router-'));
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -226,19 +226,35 @@ test('enable/disable round-trip edits config.toml in place and records state', (
   assert.equal(readRouterSetupState({ stateDir }).enabled, false);
 });
 
-test('classifyCodexMode: local router base_url is judged by model name, not as third-party blindly', () => {
+test('classifyCodexMode: routed mode keeps official quota chain alive regardless of global model', () => {
   const routerConfig = 'model = "gpt-6.2-sol"\nmodel_provider = "chatgpt-http"\n[model_providers.chatgpt-http]\nbase_url = "http://127.0.0.1:17842/v1"\nwire_api = "responses"\nrequires_openai_auth = true\n';
   const gpt = classifyCodexMode(parseCodexConfigToml(routerConfig));
   assert.equal(gpt.routed, true);
   assert.equal(gpt.mode, 'official');
-  assert.equal(gpt.label, 'ChatGPT 官方订阅');
+  assert.equal(gpt.label, '混合模型路由（官方 + DeepSeek）');
+  // Codex 会把「某次对话选过的 deepseek-flash」写进全局 model，但另一个对话仍可用 GPT；
+  // 顶层 model 不能代表当前对话，否则会把官方额度刷新/托管/切号/预热全误停。
   const ds = classifyCodexMode(parseCodexConfigToml(routerConfig.replace('model = "gpt-6.2-sol"', 'model = "deepseek-flash"')));
   assert.equal(ds.routed, true);
-  assert.equal(ds.mode, 'third_party');
-  assert.equal(ds.label, '第三方模型（DeepSeek）');
+  assert.equal(ds.mode, 'official');
+  assert.equal(ds.label, '混合模型路由（官方 + DeepSeek）');
   // 现有官方/第三方判定不受影响
   assert.equal(classifyCodexMode(parseCodexConfigToml('model_provider = "chatgpt-http"\n[model_providers.chatgpt-http]\nbase_url = "https://chatgpt.com/backend-api/codex"\n')).mode, 'official');
   assert.equal(classifyCodexMode(parseCodexConfigToml('model = "deepseek-flash"\nmodel_provider = "deepseek"\n[model_providers.deepseek]\nbase_url = "https://api.deepseek.com/"\n')).mode, 'third_party');
+});
+
+test('isDeepSeekCurrentlyActive: routed mode follows the last real gateway request, not global model', () => {
+  const now = Date.parse('2026-12-28T05:35:00Z');
+  const routed = classifyCodexMode(parseCodexConfigToml('model = "deepseek-flash"\nmodel_provider = "chatgpt-http"\n[model_providers.chatgpt-http]\nbase_url = "http://127.0.0.1:17842/v1"\n'));
+  assert.equal(isDeepSeekCurrentlyActive({ mode: routed, lastRoute: { kind: 'official', at: now - 1000 }, setupEnabled: true, now }), false);
+  assert.equal(isDeepSeekCurrentlyActive({ mode: routed, lastRoute: { kind: 'deepseek', at: now - 1000 }, setupEnabled: true, now }), true);
+  // 超过 10 分钟没走 DeepSeek 就回到官方额度圆环，避免切走后一直挂着余额
+  assert.equal(isDeepSeekCurrentlyActive({ mode: routed, lastRoute: { kind: 'deepseek', at: now - 11 * 60 * 1000 }, setupEnabled: true, now }), false);
+  // 路由没启用时不认 lastRoute
+  assert.equal(isDeepSeekCurrentlyActive({ mode: routed, lastRoute: { kind: 'deepseek', at: now - 1000 }, setupEnabled: false, now }), false);
+  // 非路由的纯第三方模式沿用旧判定
+  const legacy = classifyCodexMode(parseCodexConfigToml('model = "deepseek-flash"\nmodel_provider = "deepseek"\n[model_providers.deepseek]\nbase_url = "https://api.deepseek.com/"\n'));
+  assert.equal(isDeepSeekCurrentlyActive({ mode: legacy, now }), true);
 });
 
 test('server.mjs wires the router into startup and /api/status', () => {
@@ -246,6 +262,7 @@ test('server.mjs wires the router into startup and /api/status', () => {
   assert.match(server, /import \{ createCodexRouter, CODEX_ROUTER_DEFAULT_PORT \} from '\.\/codex-router\.mjs';/);
   assert.match(server, /codexRouterInstance = createCodexRouter\(\{ port: Number\(config\.codexRouterPort\) \|\| CODEX_ROUTER_DEFAULT_PORT \}\);/);
   assert.match(server, /codexRouter:publicCodexRouterState\(\),/);
+  assert.match(server, /isDeepSeekCurrentlyActive\(\{\s*\n\s*mode,\s*\n\s*lastRoute: codexRouterInstance\?\.state\?\.lastRoute/);
   assert.equal(CODEX_ROUTER_DEFAULT_PORT, 17842);
   assert.ok(fs.existsSync(path.join(here, '..', 'codex-deepseek-models.json')));
 });
