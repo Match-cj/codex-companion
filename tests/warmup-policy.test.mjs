@@ -206,7 +206,7 @@ test('confirm dialog is shielded from the global outside-click hook so Yes is no
   const choice = widget.indexOf('$choice=Show-WidgetConfirm', shown);
   const unlock = widget.indexOf('$script:ModalInProgress=$false', shown);
   assert.ok(shown > 0 && lock > shown && choice > lock && unlock > choice, 'modal lock must wrap the confirm dialog');
-  // 切换账号确认框（v1.0.152）也改成同款卡片弹窗，同样被 ModalInProgress 罩住。
+  // 切换账号确认框（v1.0.153）也改成同款卡片弹窗，同样被 ModalInProgress 罩住。
   const switchShown = widget.indexOf("Trace-WidgetSwitch 'confirmation_shown'");
   const switchLock = widget.indexOf('$script:ModalInProgress=$true', switchShown);
   const switchChoice = widget.indexOf('Show-WidgetConfirm', switchShown);
@@ -303,7 +303,7 @@ test('widget, server and package versions stay aligned', () => {
   const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
   const widget = fs.readFileSync(new URL('../Quota Widget WPF.ps1', import.meta.url), 'utf8');
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '1.0.152');
-  assert.match(server, /const APP_VERSION = '1\.0\.152'/);
-  assert.match(widget, /\$script:AppVersion='1\.0\.152'/);
+  assert.equal(pkg.version, '1.0.153');
+  assert.match(server, /const APP_VERSION = '1\.0\.153'/);
+  assert.match(widget, /\$script:AppVersion='1\.0\.153'/);
 });

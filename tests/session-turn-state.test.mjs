@@ -74,7 +74,7 @@ test('server.mjs: seeds long sessions with the last turn state and treats live s
   assert.match(server, /const codexSessionLastWriteAt = new Map\(\);/);
   assert.match(server, /const lastTurn = await readLastSessionTurnState\(file\)/);
   assert.match(server, /codexSessionLastWriteAt\.set\(file, Date\.now\(\)\);/);
-  // v1.0.152：启动时和实时追加都要记下最近对话模型，供圆环判断当前通道
+  // v1.0.153：启动时和实时追加都要记下最近对话模型，供圆环判断当前通道
   assert.match(server, /const lastModel = await readLastSessionModel\(file\)/);
   assert.match(server, /const sawModel = sessionModelFromEvent\(event\);\s*\n\s*if \(sawModel\) observeConversationModel/);
   assert.match(server, /conversationModel: latestConversationModel/);

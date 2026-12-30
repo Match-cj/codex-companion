@@ -46,6 +46,22 @@ test('routing primitives: model name / upstream target / path stripping', () => 
   assert.equal(readModelFromBody(Buffer.alloc(0)), '');
 });
 
+test('readModelFromBody: huge request bodies (image edits) are scanned with a bounded slice instead of JSON.parse of the whole thing', () => {
+  // 几十 MB 的 base64 图片请求体如果整份 toString + JSON.parse，会同步堵住事件循环、冻结浮窗。
+  const huge = Buffer.from(JSON.stringify({ model: 'gpt-image-2', prompt: 'edit', image: 'A'.repeat(600 * 1024) }));
+  assert.ok(huge.length > 256 * 1024);
+  assert.equal(readModelFromBody(huge), 'gpt-image-2');
+  // 即使超大体不是合法 JSON，只要头尾能认出 model 也照样路由；认不出就返回空，绝不抛错。
+  const broken = Buffer.concat([Buffer.from('{"model": "deepseek-flash", "image":"'), Buffer.alloc(600 * 1024, 0x41), Buffer.from('"}')]);
+  assert.equal(readModelFromBody(broken), 'deepseek-flash');
+  assert.equal(readModelFromBody(Buffer.alloc(600 * 1024, 0x41)), '');
+  const server = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
+  const router = fs.readFileSync(new URL('../codex-router.mjs', import.meta.url), 'utf8');
+  assert.match(router, /const MODEL_PARSE_WHOLE_LIMIT = 256 \* 1024;/);
+  assert.match(router, /noteSlowOp\('router-body'/);
+  assert.match(server, /startPerfLagWatch\(\{ logPath: path\.join\(appDir, 'perf-lag\.log'\) \}\);/);
+});
+
 test('router forwards deepseek* to DeepSeek with its key and everything else to official with original auth', async () => {
   const seenOfficial = [];
   const seenDeepSeek = [];

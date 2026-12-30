@@ -197,6 +197,44 @@ test('summarizeSessionUsage: counts only the matching provider tokens from local
   assert.equal(summary.lastTurn.at, Date.parse('2026-12-26T01:05:00Z'));
 });
 
+test('summarizeSessionUsage: growing deepseek logs are parsed incrementally without losing or double counting tokens', () => {
+  const dir = tmpDir();
+  const nested = path.join(dir, 'sessions', '2026', '12', '30');
+  fs.mkdirSync(nested, { recursive: true });
+  const now = Date.parse('2026-12-30T02:00:00Z');
+  const file = path.join(nested, 'rollout-growing.jsonl');
+  const meta = JSON.stringify({ timestamp: '2026-12-30T00:00:00Z', type: 'session_meta', payload: { model_provider: 'deepseek' } });
+  const turn = (ts, input, output) => JSON.stringify({ timestamp: ts, type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: input, output_tokens: output, total_tokens: input + output } } } });
+  fs.writeFileSync(file, `${meta}\n${turn('2026-12-30T01:00:00Z', 100, 10)}\n`, 'utf8');
+  const first = summarizeSessionUsage({ codexHome: dir, provider: 'deepseek', days: 7, now });
+  assert.equal(first.total.total, 110);
+
+  // 追加第二回合；文件变大，只应把新增部分并进已有累加值，不能重复算第一回合。
+  fs.appendFileSync(file, `${turn('2026-12-30T01:10:00Z', 200, 20)}\n`, 'utf8');
+  const second = summarizeSessionUsage({ codexHome: dir, provider: 'deepseek', days: 7, now });
+  assert.equal(second.total.total, 330);
+  assert.equal(second.total.input, 300);
+  assert.equal(second.total.output, 30);
+  assert.equal(second.lastTurn.total, 220);
+  assert.equal(second.lastTurn.at, Date.parse('2026-12-30T01:10:00Z'));
+
+  // 末行还没写完（没有换行）时不能把半行当完整记录；写完后再统计到。
+  const thirdLine = `${turn('2026-12-30T01:20:00Z', 300, 30)}\n`;
+  fs.appendFileSync(file, thirdLine.slice(0, 30), 'utf8');
+  const partial = summarizeSessionUsage({ codexHome: dir, provider: 'deepseek', days: 7, now });
+  assert.equal(partial.total.total, 330);
+  fs.appendFileSync(file, thirdLine.slice(30), 'utf8');
+  const third = summarizeSessionUsage({ codexHome: dir, provider: 'deepseek', days: 7, now });
+  assert.equal(third.total.total, 660);
+  assert.equal(third.lastTurn.total, 330);
+
+  // 文件被重写成更短的内容（如清空重开）：回退到整份重读，不能拿旧累加值充数。
+  fs.writeFileSync(file, `${meta}\n${turn('2026-12-30T01:30:00Z', 7, 3)}\n`, 'utf8');
+  const rewritten = summarizeSessionUsage({ codexHome: dir, provider: 'deepseek', days: 7, now });
+  assert.equal(rewritten.total.total, 10);
+  assert.equal(rewritten.lastTurn.total, 10);
+});
+
 test('third-party mode pauses official-quota caretaker actions and exposes deepseek state', () => {
   assert.match(server, /async function checkCaretakerQuota\(\) \{\s*\n\s*\/\/[^\n]*\n\s*if \(isThirdPartyMode\(\)\) return;/);
   assert.match(server, /async function checkQuotaResume\(\) \{\s*\n\s*\/\/[^\n]*\n\s*if \(isThirdPartyMode\(\)\) return;/);

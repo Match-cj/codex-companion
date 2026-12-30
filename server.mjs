@@ -66,9 +66,10 @@ import { enableRouterSetup, disableRouterSetup, readRouterSetupState, setDeepSee
 import { readLastSessionTurnState, readLastSessionModel, sessionModelFromEvent, latestWriteAgeMs } from './session-turn-state.mjs';
 import { getDeepSeekApiKey, fetchDeepSeekBalance, readBalanceHistory, appendBalanceSnapshot, computeBalanceSpend, balanceTone } from './deepseek-balance.mjs';
 import { summarizeSessionUsage } from './deepseek-usage.mjs';
+import { startPerfLagWatch, setPerfPhase, noteSlowOp } from './perf-lag.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.152';
+const APP_VERSION = '1.0.153';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -2774,7 +2775,9 @@ async function refreshDeepSeekState(force = false) {
     } else {
       const history = appendBalanceSnapshot(deepseekHistoryPath(), result);
       const spend = computeBalanceSpend(history, result, now);
+      const usageStartedAt = performance.now();
       const usage = summarizeSessionUsage({ provider: 'deepseek', days: 7, now });
+      noteSlowOp('deepseek-usage', performance.now() - usageStartedAt, `files=${usage.filesScanned} lines=${usage.linesScanned}`);
       deepSeekState = { balance: result, spend, usage, error: null, refreshedAt: now, configured: true };
     }
   } catch (error) {
@@ -5278,6 +5281,9 @@ let updateIdleErrorLogged = false;
 // 重启后仍能在浮窗/网页看到原因，也让自动重试有依据。
 const updateLogPath = path.join(appDir, 'update.log');
 const updateFailurePath = path.join(appDir, 'update-last-error.json');
+// 2026-12-30 v1.0.153：主线程卡顿观测。浮窗每 3 秒同步取状态，后端一被同步动作堵住，
+// 浮窗点击/拖动就跟着冻结。把事件循环延迟和已知慢动作记到 perf-lag.log，下次再卡有据可查。
+const perfLagWatch = startPerfLagWatch({ logPath: path.join(appDir, 'perf-lag.log') });
 let updateLastError = null;
 let updateRetryInFlight = false;
 // 后台预下载补丁：网络慢的机器（公司管控机）点更新时不用再等下载，直接从
@@ -5955,6 +5961,7 @@ async function main() {
   monitorWindowsNotifications();
   setInterval(async () => {
     if (!codex?.proc) startTaskEngine().catch(e => console.error('[task engine]', e.message));
+    setPerfPhase('loop:windows-notify');
     monitorWindowsNotifications();
     for (const t of tasks.values()) {
       const decision = stallNoticeDecision(t, { now: Date.now(), stallMinutes: Number(config.stallMinutes) || 3 });
@@ -5972,6 +5979,7 @@ async function main() {
       } catch (e) { console.error('[codex router catalog]', e.message); }
     }
     // 第三方模型下改看 DeepSeek 余额，不再定时拉官方额度。
+    setPerfPhase('loop:deepseek');
     refreshDeepSeekState().catch(e => console.error('[deepseek balance]', e.message));
     if (!isThirdPartyMode() && Date.now() - lastAccountRefreshAt > config.quotaRefreshMinutes * 60000) {
       try { await refreshAccounts(); } catch (e) { console.error('[accounts]', e.message); }
@@ -5997,6 +6005,7 @@ async function main() {
     // 队列跑空收口：客观看「进行中/排队任务数」，空过静默期才通知一次。
     checkCaretakerQueueIdle();
     // 托管报告已改为退出托管时发一次（见 sendCaretakerSessionReport），不再定时发早报。
+    setPerfPhase('loop:idle');
   }, 15000);
   process.on('SIGINT', () => { stopDesktopRetryWatcher(); codex.close(); try { codexSessionWatcher?.close(); } catch {} try { feishuWsClient?.close({ force: true }); } catch {} try { notificationDb?.close(); } catch {} server.close(); process.exit(0); });
 }

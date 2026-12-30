@@ -16,6 +16,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { readDeepSeekEndpoint } from './codex-mode.mjs';
 import { readSystemProxy } from './network-health.mjs';
+import { noteSlowOp } from './perf-lag.mjs';
 
 const HttpsProxyAgent = httpsProxyAgentPkg.HttpsProxyAgent || httpsProxyAgentPkg;
 
@@ -74,14 +75,25 @@ function jsonError(res, status, message) {
   res.end(body);
 }
 
+// 大请求体（例如 /images/edits 带多张 base64 图片，动辄几十 MB）不能再整份转字符串 + JSON.parse：
+// 那是同步 CPU 活，会把同一个进程里的 /api/status 一起堵住，浮窗跟着冻结。
+// 超过 256KB 的请求体只扫描头尾各 64KB 找 "model" 字段（Codex 总把它放在开头附近），小请求照旧完整解析。
+const MODEL_PARSE_WHOLE_LIMIT = 256 * 1024;
+const MODEL_SCAN_SLICE = 64 * 1024;
 export function readModelFromBody(body) {
   if (!body || !body.length) return '';
-  try {
-    const parsed = JSON.parse(body.toString('utf8'));
-    return String(parsed && parsed.model ? parsed.model : '');
-  } catch {
-    return '';
+  if (body.length <= MODEL_PARSE_WHOLE_LIMIT) {
+    try {
+      const parsed = JSON.parse(body.toString('utf8'));
+      return String(parsed && parsed.model ? parsed.model : '');
+    } catch {
+      return '';
+    }
   }
+  const head = body.subarray(0, MODEL_SCAN_SLICE).toString('utf8');
+  const tail = body.subarray(Math.max(0, body.length - MODEL_SCAN_SLICE)).toString('utf8');
+  const match = `${head}\n${tail}`.match(/"model"\s*:\s*"([^"\\]{1,120})"/);
+  return match ? match[1] : '';
 }
 
 function isLoopbackHost(hostname) {
@@ -171,8 +183,10 @@ export function createCodexRouter(options = {}) {
       const { pathname, search } = stripRouterPrefix(req.url);
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
+      const bodyStartedAt = performance.now();
       const body = Buffer.concat(chunks);
       const model = readModelFromBody(body);
+      noteSlowOp('router-body', performance.now() - bodyStartedAt, `bytes=${body.length} path=${pathname}`);
       if (model) state.seenModels.add(model);
       const endpoint = getDeepSeekEndpoint() || {};
       const target = resolveRouterTarget({ model, deepseekBaseUrl: endpoint.baseUrl, officialBaseUrl });

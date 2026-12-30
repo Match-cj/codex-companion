@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 Add-Type 'using System; using System.Runtime.InteropServices; public static class CompanionMouse { [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key); [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags); [DllImport("user32.dll", EntryPoint="GetWindowLongW")] public static extern int GetWindowLong(IntPtr hwnd, int index); [DllImport("user32.dll", EntryPoint="SetWindowLongW")] public static extern int SetWindowLong(IntPtr hwnd, int index, int value); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }'
-$script:Port=$Port; $script:AppVersion='1.0.152'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:WarmupJob=$null; $script:WarmupPollTimer=$null; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:LastSeenQuotaRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
+$script:Port=$Port; $script:AppVersion='1.0.153'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:WarmupJob=$null; $script:WarmupPollTimer=$null; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:LastSeenQuotaRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:StatusSync=$null; $script:StatusPollerPs=$null; $script:StatusPollAsync=$null; $script:StatusParsed=$null; $script:StatusParsedRaw=''; $script:StatusRenderedSeq=-1; $script:StatusReupdateTimer=$null; $script:StatusReupdateTicks=0; $script:TestTimeChipHandler=$null
 # 手动退出标记：写进 %APPDATA%\CodexCompanion，启动器和 5 分钟自愈都看它。
 # 用户主动关掉的东西就不该自己回来；只有显式重新启动（-Resume）才清除。
 $script:DataRoot=Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'CodexCompanion'
@@ -44,6 +44,50 @@ function Trace-WidgetSwitch($stage,$accountName,$detail=''){
   Invoke-RestMethod "http://127.0.0.1:$script:Port/api/widget/switch-trace" -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($payload)) -TimeoutSec 3|Out-Null
  }catch{}
 }
+# 2026-12-30 v1.0.153：状态轮询搬到后台线程，UI 线程只读缓存，绝不再同步等 HTTP。
+# 以前 UI 线程每 3 秒同步请求一次 /api/status；后端一被同步动作堵住（如读大日志、解析大图片请求体），
+# 浮窗点击/拖动就跟着冻结几百毫秒。现在后台每 ~0.4 秒取一次放进 StatusSync，UI 只做本地解析（约 1ms）。
+function Start-StatusPoller{
+ if($SelfTest){return}
+ if($null-ne$script:StatusPollerPs){return}
+ $sync=[hashtable]::Synchronized(@{Raw='';At=0;Error='';Seq=0;Poke=0;LastPoke=0;Stop=$false})
+ $script:StatusSync=$sync
+ try{
+  $ps=[powershell]::Create()
+  [void]$ps.AddScript({
+   param($sync,$url)
+   $ErrorActionPreference='SilentlyContinue'
+   while(-not $sync.Stop){
+    $now=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $due=(($now-[double]$sync.At)-ge 400)-or($sync.Poke-gt $sync.LastPoke)
+    if($due){
+     $sync.LastPoke=$sync.Poke
+     $resp=$null
+     try{
+      $req=[System.Net.HttpWebRequest]::Create($url)
+      $req.Proxy=$null; $req.Timeout=4000; $req.ReadWriteTimeout=4000; $req.KeepAlive=$false
+      $resp=$req.GetResponse()
+      $reader=New-Object System.IO.StreamReader($resp.GetResponseStream(),[Text.Encoding]::UTF8)
+      $raw=$reader.ReadToEnd(); $reader.Close()
+      if($raw){$sync.Raw=$raw; $sync.At=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); $sync.Error=''; $sync.Seq=[int]$sync.Seq+1}
+     }catch{$sync.Error=[string]$_.Exception.Message}
+     finally{if($null-ne$resp){try{$resp.Close()}catch{}}}
+    }
+    Start-Sleep -Milliseconds 60
+   }
+  }).AddArgument($sync).AddArgument("http://127.0.0.1:$script:Port/api/status")
+  $script:StatusPollerPs=$ps
+  $script:StatusPollAsync=$ps.BeginInvoke()
+ }catch{$script:StatusPollerPs=$null; $script:StatusSync=$null}
+}
+# 用户点完某个操作后让后台立刻再取一次，并安排一次界面重绘（不阻塞 UI）。
+function Arm-StatusReupdate{
+ if($SelfTest-or$null-eq$script:StatusSync){return}
+ $now=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+ $script:StatusSync.Poke=$now
+ $script:StatusReupdateTicks=0
+ if($null-ne$script:StatusReupdateTimer-and-not$script:StatusReupdateTimer.IsEnabled){$script:StatusReupdateTimer.Start()}
+}
 function Get-Status{
  if($SelfTest){
   $reset=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+7200
@@ -55,7 +99,19 @@ function Get-Status{
    [pscustomobject]@{id='test-active';name='测试当前账号';is_active=$true;plan_type='plus';usage=[pscustomobject]@{primary_used_percent=20;primary_resets_at=$reset+7200}}
   );tasks=[pscustomobject]@{};taskActivity=[pscustomobject]@{rows=@()}}
  }
- # 后端忙时这个是右键菜单/UI 线程的主要阻塞点，2 秒足够本地回环。
+ $sync=$script:StatusSync
+ if($null-ne$sync){
+  $raw=[string]$sync.Raw
+  if($raw){
+   if($raw-ne$script:StatusParsedRaw){
+    try{$parsed=$raw|ConvertFrom-Json; if($null-ne$parsed){$script:StatusParsed=$parsed; $script:StatusParsedRaw=$raw}}catch{}
+   }
+   if($null-ne$script:StatusParsed){return $script:StatusParsed}
+  }
+  # 后台线程已经在跑了但还没拿到第一份数据：先返回空，由启动预热定时器稍后重试，别退回同步请求。
+  if([double]$sync.At-gt 0){return $null}
+ }
+ # 只有后台轮询器还没启动（自检/异常）才退回同步请求；后端忙时最多等 2 秒。
  try{Invoke-RestMethod "http://127.0.0.1:$script:Port/api/status" -TimeoutSec 2}catch{$null}
 }
 function Get-ApiErrorMessage($record){
@@ -285,8 +341,11 @@ function Show-DeepSeekRing($dsView){
  }
 }
 function Update-Widget{
+ param([switch]$NoPoke)
  $script:Status=Get-Status
  Update-UpdateBadge $script:Status
+ if(-not$NoPoke){Arm-StatusReupdate}
+ if($null-ne$script:StatusSync){$script:StatusRenderedSeq=[int]$script:StatusSync.Seq}
  $caretakerActive=Update-CaretakerIndicator $script:Status
  $runningCount=@(Get-RunningTasks $script:Status).Count
  $dsView=Get-DeepSeekView $script:Status
@@ -1382,6 +1441,9 @@ $StopMenu=New-Object Windows.Controls.MenuItem;$StopMenu.Header='中止运行中
 $Shutdown=New-Object Windows.Controls.MenuItem;$Shutdown.Header='退出 Companion（后台与浮窗）';$Shutdown.Add_Click({$choice=[Windows.MessageBox]::Show('确定退出 Companion 后台和浮窗吗？正在运行的后台任务可能中断。`n`n退出后不会再被自动拉起；要重新打开，双击桌面上的「Codex 助手」图标即可。','退出 Companion','YesNo','Warning');if($choice-ne[Windows.MessageBoxResult]::Yes){return};Set-ManualStopFlag 'companion-exit';try{Invoke-RestMethod "http://127.0.0.1:$script:Port/api/shutdown" -Method Post -ContentType 'application/json' -Body '{}' -TimeoutSec 5|Out-Null}catch{};$Window.Close()});$Menu.Items.Add($Shutdown)|Out-Null
 $OutsideTimer=New-Object Windows.Threading.DispatcherTimer;$OutsideTimer.Interval=[TimeSpan]::FromMilliseconds(60);$script:MouseWasDown=$false;$OutsideTimer.Add_Tick({$isDown=(([CompanionMouse]::GetAsyncKeyState(1)-band 0x8000)-ne 0);if($isDown-and-not$script:MouseWasDown){Handle-OutsidePointerDown ([System.Windows.Forms.Cursor]::Position)};$script:MouseWasDown=$isDown});$OutsideTimer.Start()
 $script:QuotaPollTimer=New-Object Windows.Threading.DispatcherTimer;$script:QuotaPollTimer.Interval=[TimeSpan]::FromMilliseconds(3000);$script:QuotaPollTimer.Add_Tick({Poll-QuotaRefresh});$script:QuotaPollTimer.Start()
+# 操作后后台会立刻再取一次状态；这里等新快照到了再把界面重绘一遍（不阻塞 UI，最多等 3 秒）。
+$script:StatusReupdateTimer=New-Object Windows.Threading.DispatcherTimer;$script:StatusReupdateTimer.Interval=[TimeSpan]::FromMilliseconds(250);$script:StatusReupdateTimer.Add_Tick({$sync=$script:StatusSync;if($null-eq$sync){$script:StatusReupdateTimer.Stop();return};if([int]$sync.Seq-ne$script:StatusRenderedSeq){$script:StatusReupdateTimer.Stop();$script:StatusReupdateTicks=0;Update-Widget -NoPoke;return};$script:StatusReupdateTicks++;if($script:StatusReupdateTicks-ge 12){$script:StatusReupdateTimer.Stop();$script:StatusReupdateTicks=0}})
+if(-not$SelfTest){Start-StatusPoller}
 # 刷新结果若赶上用户在点面板，先排队，等手停下来 1.2 秒后再补一次更新。
 $script:DetailRefreshTimer=New-Object Windows.Threading.DispatcherTimer;$script:DetailRefreshTimer.Interval=[TimeSpan]::FromMilliseconds(1200);$script:DetailRefreshTimer.Add_Tick({if(-not$script:DetailPendingRefresh-or$null-eq$script:Detail){$script:DetailRefreshTimer.Stop();return};if($script:SwitchInProgress-or$script:MenuOpen-or[DateTime]::UtcNow-lt$script:DetailGuardUntil){return};$script:DetailRefreshTimer.Stop();Refresh-Detail})
-$Timer=New-Object Windows.Threading.DispatcherTimer;$Timer.Interval=[TimeSpan]::FromSeconds(60);$Timer.Add_Tick({Update-Widget});$Timer.Start();$Warm=New-Object Windows.Threading.DispatcherTimer;$Warm.Interval=[TimeSpan]::FromMilliseconds(800);$script:WarmCount=0;$Warm.Add_Tick({$script:WarmCount++;if($null-ne$script:Status){$Warm.Stop();return};Update-Widget;if(@($script:Status.accounts).Count-gt 0-or$script:WarmCount-ge 6){$Warm.Stop()}});$Warm.Start();$Window.Add_Closed({Close-Detail;$Timer.Stop();$Warm.Stop();$OutsideTimer.Stop();if($null-ne$script:QuotaPollTimer){$script:QuotaPollTimer.Stop()};if($null-ne$script:DetailRefreshTimer){$script:DetailRefreshTimer.Stop()};try{$script:Mutex.ReleaseMutex()}catch{};[Windows.Threading.Dispatcher]::CurrentDispatcher.BeginInvokeShutdown('Normal')});Update-Widget;$Window.Show();Hide-FromTaskSwitcher $Window;[Windows.Threading.Dispatcher]::Run()
+$Timer=New-Object Windows.Threading.DispatcherTimer;$Timer.Interval=[TimeSpan]::FromSeconds(60);$Timer.Add_Tick({Update-Widget});$Timer.Start();$Warm=New-Object Windows.Threading.DispatcherTimer;$Warm.Interval=[TimeSpan]::FromMilliseconds(800);$script:WarmCount=0;$Warm.Add_Tick({$script:WarmCount++;if($null-ne$script:Status){$Warm.Stop();return};Update-Widget;if(@($script:Status.accounts).Count-gt 0-or$script:WarmCount-ge 6){$Warm.Stop()}});$Warm.Start();$Window.Add_Closed({Close-Detail;$Timer.Stop();$Warm.Stop();$OutsideTimer.Stop();if($null-ne$script:QuotaPollTimer){$script:QuotaPollTimer.Stop()};if($null-ne$script:DetailRefreshTimer){$script:DetailRefreshTimer.Stop()};if($null-ne$script:StatusReupdateTimer){$script:StatusReupdateTimer.Stop()};if($null-ne$script:StatusSync){$script:StatusSync.Stop=$true};try{$script:Mutex.ReleaseMutex()}catch{};[Windows.Threading.Dispatcher]::CurrentDispatcher.BeginInvokeShutdown('Normal')});Update-Widget;$Window.Show();Hide-FromTaskSwitcher $Window;[Windows.Threading.Dispatcher]::Run()
