@@ -37,7 +37,11 @@ if (-not $staging.StartsWith($allowedPrefix, [StringComparison]::OrdinalIgnoreCa
 
 try {
     New-Item -ItemType Directory -Force -Path $staging | Out-Null
-    Expand-Archive -LiteralPath $payload -DestinationPath $staging -Force
+    # PS5.1 的 Expand-Archive 在带强制覆盖参数时会调用 .NET 三参 ExtractToDirectory
+    # 重载而抛「找不到重载，参数计数为 3」；staging 是唯一 GUID 新空目录，直接用
+    # .NET Framework 始终提供的两参重载解压，不依赖 Expand-Archive 的参数分支。
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($payload, $staging)
     Get-ChildItem -LiteralPath $staging -Recurse -File | Unblock-File -ErrorAction SilentlyContinue
     if ($env:CODEX_COMPANION_FAIL_STAGE -eq 'after-extract') { throw '安装失败注入：解包后。' }
 

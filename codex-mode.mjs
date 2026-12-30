@@ -109,11 +109,20 @@ export function readDeepSeekEndpoint({ codexHome = path.join(os.homedir(), '.cod
 }
 
 // 「当前是否真的在用 DeepSeek」只用于切换圆环/卡片高亮，绝不能拿它暂停官方额度链路。
-// 混合路由模式下按网关最近一次真实请求判（10 分钟内走 deepseek 才算）；
+// 混合路由模式下以「最近一个真实对话回合用的模型」为准（conversationModel，10 分钟内有效）；
+// 没有对话记录时才退回网关 lastRoute。原因：Codex 会用 config.toml 顶层 model（常滞留
+// deepseek-flash）发内部后台请求，那些请求不写会话日志，不能让它把圆环翻成 DeepSeek 余额。
 // 非路由的老第三方模式沿用 config.toml 判定，保持既有行为。
-export function isDeepSeekCurrentlyActive({ mode = null, lastRoute = null, setupEnabled = false, now = Date.now(), recentMs = 10 * 60 * 1000 } = {}) {
+export function isDeepSeekCurrentlyActive({ mode = null, lastRoute = null, setupEnabled = false, now = Date.now(), recentMs = 10 * 60 * 1000, conversationModel = null } = {}) {
   if (mode && mode.routed) {
-    if (!setupEnabled || !lastRoute || lastRoute.kind !== 'deepseek') return false;
+    if (!setupEnabled) return false;
+    const model = String(conversationModel?.model || '').trim().toLowerCase();
+    const at = Number(conversationModel?.at || 0);
+    if (model) {
+      if (!at || now - at >= recentMs) return false;
+      return model.startsWith('deepseek');
+    }
+    if (!lastRoute || lastRoute.kind !== 'deepseek') return false;
     return now - Number(lastRoute.at || 0) < recentMs;
   }
   if (!mode || mode.mode !== 'third_party') return false;

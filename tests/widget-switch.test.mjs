@@ -8,7 +8,7 @@ const dashboard = fs.readFileSync(new URL('../dashboard.html', import.meta.url),
 test('widget and webpage use the same account-switch action after confirmation', () => {
   const action = widget.slice(widget.indexOf('function Switch-WidgetAccount('), widget.indexOf('function Warmup-WidgetAccount('));
   assert.match(action, /api\/codex\/status/);
-  assert.match(action, /MessageBoxResult\]::OK/);
+  assert.match(action, /Show-WidgetConfirm/);
   assert.match(action, /closeCodex=\$true/);
   assert.match(action, /api\/accounts\/switch/);
   assert.doesNotMatch(action, /validateOnly/);
@@ -25,10 +25,10 @@ test('inactive account cards switch only after a double click', () => {
 
 test('successful switch is nonmodal; confirmation and failure remain actionable', () => {
   const action=widget.slice(widget.indexOf('function Switch-WidgetAccount('),widget.indexOf('function Warmup-WidgetAccount('));
-  assert.match(action,/Show-WidgetNotice \(\[string\]\$result.message\)/);
-  assert.doesNotMatch(action,/MessageBox\]::Show\(\[string\]\$result.message/);
-  assert.match(action,/MessageBoxButton\]::OKCancel/);
-  assert.match(action,/账号切换失败/);
+  assert.match(action,/Show-WidgetNotice \(\[string\]\$result\.message\)/);
+  assert.doesNotMatch(action,/MessageBox\]::Show/);
+  assert.match(action,/Show-WidgetConfirm/);
+  assert.match(action,/Show-WidgetNotice "账号切换失败/);
 });
 
 test('notice stays out of taskbar, does not activate, replaces old notice and expires', {skip:process.platform!=='win32'},()=>{
@@ -55,12 +55,13 @@ if($null-ne$script:NoticeWindow-or$null-ne$script:NoticeTimer){throw 'Notice did
   const result=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-Sta','-Command',script],{encoding:'utf8',windowsHide:true,timeout:15000});
   assert.equal(result.status,0,result.stderr||result.error?.message);assert.match(result.stdout,/PASS/);
 });
-test('switch confirmation owns its window and suppresses floating-window interference', () => {
+test('switch confirmation uses the in-app card style and suppresses floating-window interference', () => {
   const action = widget.slice(widget.indexOf('function Switch-WidgetAccount('), widget.indexOf('function Warmup-WidgetAccount('));
-  assert.ok(action.indexOf('$script:SwitchInProgress=$true') < action.indexOf('MessageBox]::Show'));
-  assert.match(action, /MessageBox\]::Show\(\$owner,/);
-  assert.match(action, /MessageBoxButton\]::OKCancel/);
-  assert.match(action, /value=\$\(\[int\]\$choice\)/);
+  assert.ok(action.indexOf('$script:SwitchInProgress=$true') < action.indexOf('Show-WidgetConfirm'));
+  assert.match(action, /Show-WidgetConfirm "确定切换到【\$\{accountName\}】吗？[\s\S]{0,200}'确认切换账号' '确认切换' 'yellow'/);
+  assert.ok(action.indexOf('$script:ModalInProgress=$true') < action.indexOf('Show-WidgetConfirm'));
+  assert.match(action, /if\(-not \$choice\)/);
+  assert.match(action, /type=\$\(\$choice\.GetType\(\)\.FullName\)/);
   assert.match(widget, /if\(\$script:MenuOpen -or \$script:SwitchInProgress -or \$script:ModalInProgress\)\{return\}/);
   assert.match(widget, /function Close-Detail\(\[switch\]\$Force\)\{if\(\$script:SwitchInProgress -and -not\$Force\)\{return\}/);
   assert.match(action, /finally\{\$script:SwitchInProgress=\$false/);

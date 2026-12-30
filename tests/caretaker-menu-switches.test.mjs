@@ -148,9 +148,9 @@ test('dashboard explains each caretaker switch in plain language', () => {
   assert.match(dashboard, /到点自动开、过点自动关<\/b>/);
 });
 
-// ---------- 右键通知子菜单：8 项高频开关 + 全部设置入口 ----------
+// ---------- 右键通知子菜单：9 项高频开关 + 全部设置入口 ----------
 
-const notifyIds = ['quota_early','quota_reset_soon','quota_exhausted','quota_waste','quota_expiry','task_completed','task_approval','task_stalled'];
+const notifyIds = ['quota_early','quota_reset_soon','quota_exhausted','quota_waste','auto_warmup','quota_expiry','task_completed','task_approval','task_stalled'];
 
 test('widget notification submenu exists and writes shared notificationTypes', () => {
   assert.match(widget, /\$script:NotifyMenu\.Header='通知'/);
@@ -158,7 +158,7 @@ test('widget notification submenu exists and writes shared notificationTypes', (
   assert.match(widget, /api\/notifications\/settings" -Method Post/);
 });
 
-test('widget notification submenu lists all eight high-frequency type ids', () => {
+test('widget notification submenu lists all nine high-frequency type ids', () => {
   for (const id of notifyIds) {
     assert.match(widget, new RegExp(`id='${id}'`));
   }
@@ -173,14 +173,14 @@ test('widget notification submenu has "all settings" entry opening the full page
   assert.match(widget, /\$notifyAll\.Add_Click\(\{Start-Process "http:\/\/127\.0\.0\.1:\$script:Port\/"\}\)/);
 });
 
-test('all eight widget notification ids are accepted by the settings whitelist', () => {
+test('all nine widget notification ids are accepted by the settings whitelist', () => {
   for (const id of notifyIds) {
     assert.deepEqual(validateNotificationSettings({ notificationTypes: { [id]: false } }).notificationTypes[id], false);
     assert.deepEqual(validateNotificationSettings({ notificationTypes: { [id]: true } }).notificationTypes[id], true);
   }
 });
 
-test('dashboard still exposes the full notification table (19 types untouched)', () => {
+test('dashboard still exposes the full notification table (20 types untouched)', () => {
   assert.match(dashboard, /result\.rules\.map\(rule=>/);
   assert.match(dashboard, /setNotificationType/);
 });

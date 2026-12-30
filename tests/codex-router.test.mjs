@@ -243,15 +243,32 @@ test('classifyCodexMode: routed mode keeps official quota chain alive regardless
   assert.equal(classifyCodexMode(parseCodexConfigToml('model = "deepseek-flash"\nmodel_provider = "deepseek"\n[model_providers.deepseek]\nbase_url = "https://api.deepseek.com/"\n')).mode, 'third_party');
 });
 
-test('isDeepSeekCurrentlyActive: routed mode follows the last real gateway request, not global model', () => {
-  const now = Date.parse('2026-12-28T05:35:00Z');
+test('isDeepSeekCurrentlyActive: routed mode follows the latest real conversation model, not background gateway traffic', () => {
+  const now = Date.parse('2026-12-30T02:27:00Z');
   const routed = classifyCodexMode(parseCodexConfigToml('model = "deepseek-flash"\nmodel_provider = "chatgpt-http"\n[model_providers.chatgpt-http]\nbase_url = "http://127.0.0.1:17842/v1"\n'));
-  assert.equal(isDeepSeekCurrentlyActive({ mode: routed, lastRoute: { kind: 'official', at: now - 1000 }, setupEnabled: true, now }), false);
+  // 关键回归（12-30）：Codex 用顶层 model=deepseek-flash 打后台请求，lastRoute 是 deepseek，
+  // 但用户对话实际用的是 gpt-6.3-astra → 圆环必须显示官方额度，不能翻成 DeepSeek 余额。
+  assert.equal(isDeepSeekCurrentlyActive({
+    mode: routed, setupEnabled: true, now,
+    lastRoute: { kind: 'deepseek', at: now - 30 * 1000 },
+    conversationModel: { model: 'gpt-6.3-astra', at: now - 60 * 1000 },
+  }), false);
+  // 真实对话刚用 DeepSeek → 显示余额，哪怕网关最近一条是官方请求
+  assert.equal(isDeepSeekCurrentlyActive({
+    mode: routed, setupEnabled: true, now,
+    lastRoute: { kind: 'official', at: now - 1000 },
+    conversationModel: { model: 'deepseek-flash', at: now - 2000 },
+  }), true);
+  // 对话超过 10 分钟没动静 → 回到官方额度圆环
+  assert.equal(isDeepSeekCurrentlyActive({
+    mode: routed, setupEnabled: true, now,
+    conversationModel: { model: 'deepseek-flash', at: now - 11 * 60 * 1000 },
+  }), false);
+  // 还没有任何对话记录时才退回网关最近请求
   assert.equal(isDeepSeekCurrentlyActive({ mode: routed, lastRoute: { kind: 'deepseek', at: now - 1000 }, setupEnabled: true, now }), true);
-  // 超过 10 分钟没走 DeepSeek 就回到官方额度圆环，避免切走后一直挂着余额
   assert.equal(isDeepSeekCurrentlyActive({ mode: routed, lastRoute: { kind: 'deepseek', at: now - 11 * 60 * 1000 }, setupEnabled: true, now }), false);
-  // 路由没启用时不认 lastRoute
-  assert.equal(isDeepSeekCurrentlyActive({ mode: routed, lastRoute: { kind: 'deepseek', at: now - 1000 }, setupEnabled: false, now }), false);
+  // 路由没启用时一律不算
+  assert.equal(isDeepSeekCurrentlyActive({ mode: routed, lastRoute: { kind: 'deepseek', at: now - 1000 }, conversationModel: { model: 'deepseek-flash', at: now }, setupEnabled: false, now }), false);
   // 非路由的纯第三方模式沿用旧判定
   const legacy = classifyCodexMode(parseCodexConfigToml('model = "deepseek-flash"\nmodel_provider = "deepseek"\n[model_providers.deepseek]\nbase_url = "https://api.deepseek.com/"\n'));
   assert.equal(isDeepSeekCurrentlyActive({ mode: legacy, now }), true);
@@ -262,7 +279,11 @@ test('server.mjs wires the router into startup and /api/status', () => {
   assert.match(server, /import \{ createCodexRouter, CODEX_ROUTER_DEFAULT_PORT \} from '\.\/codex-router\.mjs';/);
   assert.match(server, /codexRouterInstance = createCodexRouter\(\{ port: Number\(config\.codexRouterPort\) \|\| CODEX_ROUTER_DEFAULT_PORT \}\);/);
   assert.match(server, /codexRouter:publicCodexRouterState\(\),/);
-  assert.match(server, /isDeepSeekCurrentlyActive\(\{\s*\n\s*mode,\s*\n\s*lastRoute: codexRouterInstance\?\.state\?\.lastRoute/);
+  assert.match(server, /isDeepSeekCurrentlyActive\(\{\s*\n\s*mode,\s*\n\s*lastRoute: codexRouterInstance\?\.state\?\.lastRoute[\s\S]{0,220}conversationModel: latestConversationModel/);
+  // 对话模型来自会话日志里的 turn_context / token_usage_record，而不是 config.toml 顶层 model
+  assert.match(server, /sessionModelFromEvent/);
+  assert.match(server, /readLastSessionModel/);
+  assert.match(server, /lastConversationModel: latestConversationModel\.model/);
   assert.equal(CODEX_ROUTER_DEFAULT_PORT, 17842);
   assert.ok(fs.existsSync(path.join(here, '..', 'codex-deepseek-models.json')));
 });

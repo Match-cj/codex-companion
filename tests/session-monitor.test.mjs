@@ -55,6 +55,8 @@ function monitorContext() {
     decisionCardKey: () => '', formatDecisionCardNotice: () => '', trimDecisionLedger: ledger => ledger || {},
     // 桌面额度用尽中断记录依赖（2026-12-24）：直接注入真实纯函数。
     isQuotaExhaustedText, rememberQuotaExhaustedRecent, pruneQuotaExhaustedRecent,
+    // v1.0.152：实时追加时记录对话模型；vm 里没有主模块 import，补桩即可。
+    sessionModelFromEvent: () => null, observeConversationModel() {},
     isThirdPartyMode: () => false,
     taskConversationLabel: async id => id, notify: async () => {}, saveConfig: async () => {} };
   vm.createContext(c);

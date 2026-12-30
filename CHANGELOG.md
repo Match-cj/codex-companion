@@ -1,3 +1,20 @@
+## [1.0.152] - 2026-12-30
+- **修复「明明用 GPT 对话，圆环仍显示 DeepSeek 余额」再次出现**。根因：Codex 会用 `config.toml` 顶层 `model`（滞留为 `deepseek-flash`）发内部后台请求（本机 10:21 连续 6 次 `/responses`，不写入任何对话日志），网关 `lastRoute` 被刷新成 deepseek，圆环跟着翻成余额并持续 10 分钟。修法：圆环改为看「最近一个真实对话回合用的模型」——从会话日志 `turn_context` / `token_usage_record` 取模型（启动时倒扫尾部补种子、实时追加也更新），10 分钟内是 `deepseek*` 才显示余额；没有对话记录时才退回网关 `lastRoute`。背景请求不再影响圆环。
+- **修复服务端每分钟卡顿约 0.9 秒导致浮窗点击/拖动一顿一顿**。根因：`deepseek-usage.mjs` 每次刷新余额都同步读取 7 天内全部 33 个会话文件（共约 700MB）逐行 `JSON.parse`，实测单次阻塞 Node 主线程 0.62–0.9 秒（每 60 秒一次）；浮窗每 3 秒在 UI 线程同步取一次状态，正好撞上就被冻住，Launcher 健康检查偶发超时也会杀进程重启（昨晚 23:21、23:36 两次）。
+- 修法：① 读文件头 `session_meta.model_provider`，provider 不匹配（路由模式下绝大多数是 `chatgpt-http`）直接跳过，不再读整份日志；② 按文件 mtime+size 缓存解析结果，没变化的文件不重读；冷启动首次 0.44s、之后约 26ms。
+- 验收：新增/更新 `codex-router.test.mjs`（背景 deepseek 请求 + 最新对话 gpt → 不翻余额；真实对话 deepseek → 显示余额；超 10 分钟回落）、`session-turn-state.test.mjs`（倒扫取模型）、`deepseek-mode.test.mjs` 保持通过。
+
+## [1.0.151] - 2026-12-29
+- **账号切换确认框改成浮窗同款卡片样式**（深色底 + 黄色描边 + 圆角按钮，与预热确认/混合路由确认一致），不再弹系统灰白 MessageBox；文案改为「确认切换账号」标题 +「确认切换 / 取消」按钮。切换失败提示也从系统弹窗改为浮窗同款红色提示。
+- 确认弹窗期间设置 `ModalInProgress` 挡掉面板外点击钩子，与预热确认一致，避免误触把确认框关掉；成功/取消/失败链路与 trace 记录不变。
+- `tests/widget-switch.test.mjs` 同步改为断言卡片式确认与 `ModalInProgress` 保护。
+
+## [1.0.150] - 2026-12-29
+- **修复安装包在 Windows PowerShell 5.1 下解压直接崩溃（「找不到 ExtractToDirectory 的重载，参数计数为 3」）导致程序整个消失**。起因——`Install Portable.ps1` 用 `Expand-Archive -Force` 解包；PS5.1 的 `-Force` 分支会去调 .NET 三参 `ExtractToDirectory` 重载（.NET Framework 根本没有），于是刚重装/修复时旧安装目录已被挪走、解压立刻抛错中断，安装目录留下空壳，计划任务自愈也找不到脚本（16:33 事故）。
+- 修法：改为显式调用 `[System.IO.Compression.ZipFile]::ExtractToDirectory($payload, $staging)`（两参，.NET Framework 始终提供；staging 是每次新建的空目录）。`tests/startup-chain.test.mjs` 新增防回归断言：`Install Portable.ps1` 不得再出现 `Expand-Archive ... -Force`。
+- **右键「通知」子菜单新增「自动预热」开关（第 9 项，`auto_warmup`）**：自动预热真正发出请求并启动额度窗口后是否提醒你；关掉只停这条提醒，不影响预热本身。写入同一份 `notificationTypes`，与完整网页设置互通；全部通知设置入口计数 19→20。
+- 验收：全量测试通过、浮窗自检零错；v1.0.150 安装包重装恢复本机程序目录，账号/备注/路由/余额记录全部保留。
+
 ## [1.0.149] - 2026-12-28
 - **修复「另一个对话明明在用 GPT，浮窗圆环却显示 DeepSeek 余额，且官方额度到点不刷新」**。起因——Codex 桌面端会把「某次选过的模型」写进 `~/.codex/config.toml` 顶层 `model`，而每个对话自己的模型选择是独立覆盖的。用户在一个对话选过 `deepseek-flash` 后，顶层 `model` 就一直是它；之后在另一个对话选 `GPT-6.3 Astra` 并不会改回去。`classifyCodexMode` 在路由模式下按顶层 `model` 判第三方，于是把整个官方链路当成「第三方 DeepSeek 模式」：① 圆环显示 DeepSeek 余额；② 官方 5 小时额度定时刷新、点击刷新、托管、自动切号、预热、额度恢复续跑全部暂停（本机 12:43 后官方额度再没刷新，设计二组 13:13 已重置仍显示 0%）。
 - 修法：① 混合路由模式下不再用顶层 `model` 判模式，统一记 `official`（`label='混合模型路由（官方 + DeepSeek）'`），只有非路由的纯第三方 provider / apiKey 模式才 `third_party`，官方额度链路在混合路由下永远保持运转；② 新增纯函数 `isDeepSeekCurrentlyActive`，圆环/卡片高亮改按本机网关最近一次真实请求的通道判（10 分钟内走过 `deepseek` 才算在用，否则显示官方 5 小时额度），DeepSeek 余额与今日花费仍常驻在详情卡与悬停里；③ 浮窗与网页文案同步去掉「官方托管已暂停」这类不再成立的说法。

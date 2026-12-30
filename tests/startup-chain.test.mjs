@@ -111,6 +111,14 @@ test('install scripts no longer register wscript/VBS, and load PowerShell direct
   assert.match(startup, /conhost\.exe/);
 });
 
+test('portable installer extracts payload without PS5.1 Expand-Archive -Force crash', () => {
+  // 2026-12-29：PS5.1 的 Expand-Archive -Force 会调用 .NET 三参 ExtractToDirectory 而抛
+  // "找不到重载，参数计数为 3"，安装包在解包阶段中断（当时旧目录已被替换流程耗尽）。
+  const portable = read('Install Portable.ps1');
+  assert.doesNotMatch(portable, /Expand-Archive[^\r\n]*-Force/i);
+  assert.match(portable, /\[System\.IO\.Compression\.ZipFile\]::ExtractToDirectory\(\$payload,\s*\$staging\)/);
+});
+
 test('widget launchers no longer spawn the VBS file', () => {
   const starter = read('Start Codex Companion.ps1');
   const desktop = read('desktop-client.mjs');

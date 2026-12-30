@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 Add-Type 'using System; using System.Runtime.InteropServices; public static class CompanionMouse { [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key); [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags); [DllImport("user32.dll", EntryPoint="GetWindowLongW")] public static extern int GetWindowLong(IntPtr hwnd, int index); [DllImport("user32.dll", EntryPoint="SetWindowLongW")] public static extern int SetWindowLong(IntPtr hwnd, int index, int value); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }'
-$script:Port=$Port; $script:AppVersion='1.0.149'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:WarmupJob=$null; $script:WarmupPollTimer=$null; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:LastSeenQuotaRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
+$script:Port=$Port; $script:AppVersion='1.0.152'; $script:Status=$null; $script:Detail=$null; $script:DetailClosedAt=[DateTime]::MinValue; $script:SwitchableCardsBuilt=0; $script:SwitchGestureCardsBuilt=0; $script:SwitchButtonCardsBuilt=0; $script:SwitchButtonInvocations=0; $script:LoginExpiredCardsBuilt=0; $script:SwitchInProgress=$false; $script:WarmupInProgress=$false; $script:ModalInProgress=$false; $script:WarmupJob=$null; $script:WarmupPollTimer=$null; $script:UpdateInfo=$null; $script:Updating=$false; $script:UpdateCardsBuilt=0; $script:UpdateButtonInvocations=0; $script:QuotaRefreshInFlight=$false; $script:QuotaRefreshStartedAt=0; $script:QuotaRefreshDeadline=[DateTime]::UtcNow; $script:QuotaPollTimer=$null; $script:RefreshMenuItem=$null; $script:DetailGuardUntil=[DateTime]::UtcNow; $script:DetailPendingRefresh=$false; $script:DetailRefreshTimer=$null; $script:DetailRefreshLabel=$null; $script:LastAutoRefreshAt=0; $script:LastSeenQuotaRefreshAt=0; $script:TimeMode='remaining'; $script:TimeChipLabel=$null; $script:TestTimeChip=$null; $script:TestTimeChipHandler=$null
 # 手动退出标记：写进 %APPDATA%\CodexCompanion，启动器和 5 分钟自愈都看它。
 # 用户主动关掉的东西就不该自己回来；只有显式重新启动（-Resume）才清除。
 $script:DataRoot=Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'CodexCompanion'
@@ -610,10 +610,13 @@ function Switch-WidgetAccount($accountId,$accountName){
   $state=Invoke-RestMethod "http://127.0.0.1:$script:Port/api/codex/status" -TimeoutSec 8
   $desktopText=if($state.running){'检测到 ChatGPT/Codex 正在运行；确认后会先将它关闭，切换成功再自动重新打开。'}else{'确认后会切换账号，并自动打开 ChatGPT/Codex。'}
   Trace-WidgetSwitch 'confirmation_shown' $accountName
-  $owner=if($null-ne$script:Detail -and $script:Detail.IsVisible){$script:Detail}else{$Window}
-  $choice=[Windows.MessageBox]::Show($owner,"确定切换到【${accountName}】吗？`n`n$desktopText`n`n请点击确定继续，点击取消不会切换。",'确认切换账号',[Windows.MessageBoxButton]::OKCancel,[Windows.MessageBoxImage]::Warning)
-  Trace-WidgetSwitch 'confirmation_result' $accountName ("result=$choice value=$([int]$choice) type=$($choice.GetType().FullName) widget=$script:AppVersion pid=$PID")
-  if($choice -ne [Windows.MessageBoxResult]::OK){Trace-WidgetSwitch 'confirmation_cancelled' $accountName ([string]$choice);return}
+  $choice=$false
+  $script:ModalInProgress=$true
+  try{
+   $choice=Show-WidgetConfirm "确定切换到【${accountName}】吗？`n`n$desktopText`n`n点「确认切换」继续，点「取消」不会切换。" '确认切换账号' '确认切换' 'yellow'
+   Trace-WidgetSwitch 'confirmation_result' $accountName ("result=$choice value=$([int]$choice) type=$($choice.GetType().FullName) widget=$script:AppVersion pid=$PID")
+  }finally{$script:ModalInProgress=$false}
+  if(-not $choice){Trace-WidgetSwitch 'confirmation_cancelled' $accountName ([string]$choice);return}
   Trace-WidgetSwitch 'request_started' $accountName
   [Windows.Input.Mouse]::OverrideCursor=[Windows.Input.Cursors]::Wait
   $payload=@{id=$accountId;closeCodex=$true;source='widget'}|ConvertTo-Json -Compress
@@ -627,7 +630,8 @@ function Switch-WidgetAccount($accountId,$accountName){
   Show-WidgetNotice ([string]$result.message)
  }catch{
   Trace-WidgetSwitch 'failed' $accountName (Get-ApiErrorMessage $_)
-  [Windows.MessageBox]::Show("账号切换失败：`n$(Get-ApiErrorMessage $_)",'Codex Companion','OK','Error')|Out-Null
+  $script:ModalInProgress=$true
+  try{Show-WidgetNotice "账号切换失败：`n$(Get-ApiErrorMessage $_)" 12 'Codex Companion' 'red'}finally{$script:ModalInProgress=$false}
  }finally{$script:SwitchInProgress=$false;[Windows.Input.Mouse]::OverrideCursor=$null;Ensure-WidgetTopmost}
 }
 function Format-WindowClock($seconds){try{[DateTimeOffset]::FromUnixTimeSeconds([int64]$seconds).ToLocalTime().ToString('HH:mm')}catch{''}}
@@ -1093,7 +1097,7 @@ function Update-RetryMenuItem($cachedStatus=$null){
  $script:RetryToggleBusy=$false
 }
 $script:RetryItem=New-Object Windows.Controls.MenuItem;$script:RetryItem.IsCheckable=$true;$script:RetryItem.Header='桌面端自动重试';$script:RetryItem.Add_Click({if($script:RetryToggleBusy){return};$script:RetryToggleBusy=$true;$want=[bool]$script:RetryItem.IsChecked;$body=if($want){'{"desktopRetryAutoClick":true}'}else{'{"desktopRetryAutoClick":false}'};try{Invoke-RestMethod "http://127.0.0.1:$script:Port/api/config" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 10|Out-Null;Update-Widget;Show-WidgetNotice "自动重试已$(if($want){'开启'}else{'关闭'})。" 6 '桌面端自动重试' 'green'}catch{Show-WidgetNotice "切换失败：`n$(Get-ApiErrorMessage $_)" 10 'Codex Companion' 'red'}finally{$script:RetryToggleBusy=$false}});if($Menu.Items.Count-ge 2){$Menu.Items.Insert(2,$script:RetryItem)|Out-Null}else{$Menu.Items.Add($script:RetryItem)|Out-Null};Update-RetryMenuItem
-# 通知子菜单（2026-12-21）：8 项高频通知开关 + 全部设置入口；与完整页面读写同一份 notificationTypes，勾哪边都同步。
+# 通知子菜单（2026-12-21）：9 项高频通知开关 + 全部设置入口；与完整页面读写同一份 notificationTypes，勾哪边都同步。
 # 托管子菜单（2026-12-26 精简）：第一项点一下立即开/关；「托管时间」「保留额度」各自把开关和数值收进一个子菜单。
 $script:CaretakerMenu=$null;$script:CaretakerToggleBusy=$false;$script:CaretakerItems=@{}
 function Update-CaretakerMenuItem($cachedStatus=$null){
@@ -1257,7 +1261,7 @@ function Update-AutoWarmMenuItem($cachedStatus=$null){
  $script:AutoWarmToggleBusy=$false
 }
 $script:AutoWarmItem=New-Object Windows.Controls.MenuItem;$script:AutoWarmItem.IsCheckable=$true;$script:AutoWarmItem.Header='自动预热';$script:AutoWarmItem.ToolTip='只对窗口确实空闲的号发一次最小预热，提前开好 5 小时窗口；窗口计时中、正在用的号会跳过。不会关你的 Codex，也不会让额度重置更快。检查间隔可在完整页面改。';$script:AutoWarmItem.Add_Click({if($script:AutoWarmToggleBusy){return};$script:AutoWarmToggleBusy=$true;$want=[bool]$script:AutoWarmItem.IsChecked;$body=if($want){'{"autoWarmupEnabled":true}'}else{'{"autoWarmupEnabled":false}'};try{Invoke-RestMethod "http://127.0.0.1:$script:Port/api/notifications/settings" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 10|Out-Null;Update-Widget;Show-WidgetNotice "自动预热已$(if($want){'开启'}else{'关闭'})。" 7 '自动预热' 'green'}catch{Show-WidgetNotice "切换失败：`n$(Get-ApiErrorMessage $_)" 10 'Codex Companion' 'red'}finally{$script:AutoWarmToggleBusy=$false}});if($Menu.Items.Count-ge 4){$Menu.Items.Insert(4,$script:AutoWarmItem)|Out-Null}else{$Menu.Items.Add($script:AutoWarmItem)|Out-Null}
-# 通知子菜单（2026-12-21）：8 项高频通知开关 + 全部设置入口；与完整页面读写同一份 notificationTypes，勾哪边都同步。
+# 通知子菜单（2026-12-21）：9 项高频通知开关 + 全部设置入口；与完整页面读写同一份 notificationTypes，勾哪边都同步。
 $script:NotifyMenu=$null;$script:NotifyToggleBusy=$false;$script:NotifyItems=@{};$script:NotifyLabels=@{}
 function Update-NotifyMenuItem{
  if($null-eq$script:NotifyMenu){return}
@@ -1287,6 +1291,7 @@ $notifyDefs=@(
  @{id='quota_reset_soon';label='额度即将重置';tip='快到重置时间了提醒你；提前多久提醒在完整页面设。默认开。'},
  @{id='quota_exhausted';label='额度用尽';tip='额度用到 100% 时提醒你。默认开。'},
  @{id='quota_waste';label='防浪费提醒';tip='5 小时额度快重置了还剩很多，提醒你别浪费。默认开。'},
+ @{id='auto_warmup';label='自动预热';tip='自动预热真正发出请求并启动额度窗口后提醒你；关闭后仍会自动预热，只是不发这条通知。默认开。'},
  @{id='quota_expiry';label='重置次数到期';tip='重置次数快到期（7 天内）时提醒你。默认开。'},
  @{id='task_completed';label='主对话完成';tip='主对话做完或中止时提醒你；只报结果不报过程。默认开。'},
  @{id='task_approval';label='等待我确认';tip='后台任务要你拍板或补信息时提醒你。默认开。'},
@@ -1299,11 +1304,11 @@ foreach($def in $notifyDefs){
  $script:NotifyLabels[$id]=[string]$def.label;$script:NotifyItems[$id]=$it;$script:NotifyMenu.Items.Add($it)|Out-Null
 }
 $script:NotifyMenu.Items.Add((New-Object Windows.Controls.Separator))|Out-Null
-$notifyAll=New-Object Windows.Controls.MenuItem;$notifyAll.Header='全部通知设置…（共 19 项，在完整页面）';$notifyAll.ToolTip='打开完整网页，开关全部通知类型、改提醒时间和免打扰时段。';$notifyAll.Add_Click({Start-Process "http://127.0.0.1:$script:Port/"});$script:NotifyMenu.Items.Add($notifyAll)|Out-Null
+$notifyAll=New-Object Windows.Controls.MenuItem;$notifyAll.Header='全部通知设置…（共 20 项，在完整页面）';$notifyAll.ToolTip='打开完整网页，开关全部通知类型、改提醒时间和免打扰时段。';$notifyAll.Add_Click({Start-Process "http://127.0.0.1:$script:Port/"});$script:NotifyMenu.Items.Add($notifyAll)|Out-Null
 $script:NotifyMenu.Add_SubmenuOpened({$script:MenuOpen=$true;Update-NotifyMenuItem})
 if($Menu.Items.Count-ge 4){$Menu.Items.Insert(4,$script:NotifyMenu)|Out-Null}else{$Menu.Items.Add($script:NotifyMenu)|Out-Null}
 $Menu.Add_Opened({$script:MenuOpen=$true;$st=Get-Status;Update-RetryMenuItem $st;Update-CaretakerMenuItem $st;Update-AutoWarmMenuItem $st;Update-RouterMenuItem $st});$st=Get-Status;Update-RetryMenuItem $st;Update-CaretakerMenuItem $st;Update-AutoWarmMenuItem $st;Update-RouterMenuItem $st
-# 混合模型路由（2026-12-27 v1.0.149）：右键里直接启用/恢复，不用去找 bat 脚本；新电脑第一次启用时可在这里填 DeepSeek Key。
+# 混合模型路由（2026-12-27 v1.0.150）：右键里直接启用/恢复，不用去找 bat 脚本；新电脑第一次启用时可在这里填 DeepSeek Key。
 $script:RouterMenu=New-Object Windows.Controls.MenuItem;$script:RouterMenu.Header='混合模型路由：未启用';$script:RouterMenu.ToolTip='同一个 Codex 模型选择器里同时显示官方 GPT 和 DeepSeek，点哪个走哪个。只支持官方订阅 + DeepSeek API。'
 $script:RouterToggleBusy=$false
 function Update-RouterMenuItem($cachedStatus=$null){

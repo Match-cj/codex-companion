@@ -63,12 +63,12 @@ import { readCodexMode, readDeepSeekEndpoint, isDeepSeekCurrentlyActive } from '
 import { applySessionLimitOnSettingsChange, caretakerSessionDue, describeSessionLimit, formatSessionRemaining } from './caretaker-session.mjs';
 import { createCodexRouter, CODEX_ROUTER_DEFAULT_PORT } from './codex-router.mjs';
 import { enableRouterSetup, disableRouterSetup, readRouterSetupState, setDeepSeekApiKey, readDeepSeekProviderStatus, syncCatalogWithSeenModels } from './codex-router-setup.mjs';
-import { readLastSessionTurnState, latestWriteAgeMs } from './session-turn-state.mjs';
+import { readLastSessionTurnState, readLastSessionModel, sessionModelFromEvent, latestWriteAgeMs } from './session-turn-state.mjs';
 import { getDeepSeekApiKey, fetchDeepSeekBalance, readBalanceHistory, appendBalanceSnapshot, computeBalanceSpend, balanceTone } from './deepseek-balance.mjs';
 import { summarizeSessionUsage } from './deepseek-usage.mjs';
 
 const execFileAsync = promisify(execFile);
-const APP_VERSION = '1.0.149';
+const APP_VERSION = '1.0.152';
 const NOTIFICATION_HISTORY_LIMIT = 200;
 
 // 路径常量统一在 app-paths.mjs，加密在 credential-crypto.mjs / portable-backup.mjs。
@@ -451,9 +451,18 @@ function cancelPendingDesktopReview(threadId) {
 const codexSessionAutoTakeoverThreads = new Set();
 const feishuTopicCreationLocks = new Map();
 const sessionActivities = new Map();
-// 会话文件最近一次「真实新增」的时间（2026-12-27 v1.0.149）：Codex 执行命令/子代理时 JSONL 持续增长，
+// 会话文件最近一次「真实新增」的时间（2026-12-27 v1.0.150）：Codex 执行命令/子代理时 JSONL 持续增长，
 // 这是「还在忙」的客观心跳；托管判空时最近还在写就不算空，防长会话状态丢失导致误报「这一批做完了」。
 const codexSessionLastWriteAt = new Map();
+// 最近一个真实对话回合用的模型（2026-12-30 v1.0.152）：圆环判断当前是否在用 DeepSeek 只看它，
+// 不看网关 lastRoute（Codex 后台内部请求会用顶层 model=deepseek-flash 打到路由，但不属于任何对话）。
+let latestConversationModel = { model: '', at: 0, threadId: '' };
+function observeConversationModel(found, threadId = '') {
+  if (!found || !found.model) return;
+  const at = Number(found.at) || 0;
+  if (latestConversationModel.at && at && at < latestConversationModel.at) return;
+  latestConversationModel = { model: String(found.model), at: at || Date.now(), threadId: String(threadId || '') };
+}
 // Reactions can be delivered more than once by Feishu (and users may tap OK
 // repeatedly). Keep one continue request in flight per conversation so a
 // single failed turn does not become several competing writers.
@@ -590,6 +599,8 @@ async function seedSessionActivity(file, kind, stat) {
   // 长会话（超过尾部 1MB 回放窗，例如正在跑几小时的 8MB 主对话）会把更早的 task_started 截掉，
   // 重启后状态落成 unknown、publicTaskActivity() 看不到它。倒扫最近一条 turn 事件补回真实状态。
   const seededThreadId = sessionThreadId(file);
+  const lastModel = await readLastSessionModel(file).catch(() => null);
+  if (lastModel) observeConversationModel(lastModel, seededThreadId);
   const seededRow = seededThreadId ? sessionActivities.get(seededThreadId) : null;
   if (seededThreadId && (!seededRow || !seededRow.status || seededRow.status === 'unknown')) {
     const lastTurn = await readLastSessionTurnState(file).catch(() => null);
@@ -2679,7 +2690,7 @@ let deepSeekState = { balance: null, spend: null, usage: null, error: null, refr
 let deepSeekRefreshInFlight = false;
 function deepseekHistoryPath() { return path.join(appDir, DEEPSEEK_HISTORY_FILE); }
 let codexRouterInstance = null;
-// 混合模型路由的配置开关状态（2026-12-27 v1.0.149）：要不要把 Codex 的 base_url 指到本机路由、
+// 混合模型路由的配置开关状态（2026-12-27 v1.0.150）：要不要把 Codex 的 base_url 指到本机路由、
 // DeepSeek Key 配没配——给浮窗/网页显示与启用/恢复按钮用。只存布尔，不缓存 Key。
 let codexRouterSetup = { setupEnabled: false, deepseekKeyConfigured: false };
 function refreshCodexRouterSetup() {
@@ -2699,6 +2710,10 @@ function publicCodexRouterState() {
     port: st.port,
     baseUrl: `http://127.0.0.1:${st.port}/v1`,
     lastRoute: st.lastRoute || null,
+    // 最近一个真实对话回合用的模型（圆环判当前通道的依据，便于排障）
+    lastConversationModel: latestConversationModel.model
+      ? { model: latestConversationModel.model, at: latestConversationModel.at, threadId: latestConversationModel.threadId }
+      : null,
     stats: st.stats,
     lastError: st.lastError || null,
     ...codexRouterSetup,
@@ -2710,6 +2725,7 @@ function isDeepSeekActiveMode(mode = codexMode) {
     mode,
     lastRoute: codexRouterInstance?.state?.lastRoute || null,
     setupEnabled: codexRouterSetup.setupEnabled,
+    conversationModel: latestConversationModel,
     now: Date.now(),
   });
 }
@@ -3523,7 +3539,7 @@ function checkCaretakerQueueIdle() {
   if (config.caretakerQueueIdleEnabled === false) return;
   const activeCount = publicTaskActivity().length;
   const pendingResumeCount = Object.keys(config.caretakerQuotaResumePending || {}).length;
-  // 2026-12-27 v1.0.149：Codex 执行命令/子代理时会话 JSONL 一直在长；最近还在写就算「还在忙」，
+  // 2026-12-27 v1.0.150：Codex 执行命令/子代理时会话 JSONL 一直在长；最近还在写就算「还在忙」，
   // 不靠内存里可能丢掉的 running 状态（长会话跨越尾部 1MB 窗、服务重启后曾经误判为空）。
   const sessionBusyMs = Number(config.caretakerQueueIdleSessionBusyMs) > 0 ? Number(config.caretakerQueueIdleSessionBusyMs) : 90000;
   const sessionIdleMs = latestWriteAgeMs(codexSessionLastWriteAt.values());
@@ -4083,6 +4099,8 @@ async function processCodexSessionAppend(file) {
     for (const line of lines) {
       let event;
       try { event = JSON.parse(line); } catch { continue; }
+      const sawModel = sessionModelFromEvent(event);
+      if (sawModel) observeConversationModel(sawModel, sessionThreadId(file));
       if (event?.type === 'session_meta') {
         rememberSessionIdentity(file, event.payload);
         codexSessionKinds.set(file, sessionKindFromMeta(event.payload));
